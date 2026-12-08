@@ -47,8 +47,8 @@ document.addEventListener('DOMContentLoaded', () => {
       alerta.textContent = mensaje;
       alerta.style.display = 'block';
       alerta.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
-    } else {
-      alert(mensaje);
+    } else if (typeof mostrarToast === 'function') {
+      mostrarToast(mensaje, 'error');
     }
   }
 

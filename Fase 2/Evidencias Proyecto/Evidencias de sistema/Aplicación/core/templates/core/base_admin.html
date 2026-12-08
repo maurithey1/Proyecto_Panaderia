@@ -28,6 +28,8 @@
                 ✓
               {% elif message.tags == 'error' %}
                 ✕
+              {% elif message.tags == 'warning' %}
+                ⚠
               {% else %}
                 ℹ
               {% endif %}
@@ -94,7 +96,7 @@
       <div class="admin-cabecera__acciones">
         <!-- Campana de Notificaciones -->
         <div class="admin-dropdown" id="notifDropdown">
-          <button type="button" class="admin-dropdown__toggle" onclick="toggleNotifMenu()" aria-expanded="false" style="position: relative; padding: 6px 10px;">
+          <button type="button" class="admin-dropdown__toggle" onclick="toggleNotifMenu()" aria-expanded="false">
             <svg class="icono" aria-hidden="true"><use href="#i-campana"/></svg>
             {% if cant_notificaciones_no_leidas > 0 %}
               <span class="badge-contador-campana">{{ cant_notificaciones_no_leidas }}</span>

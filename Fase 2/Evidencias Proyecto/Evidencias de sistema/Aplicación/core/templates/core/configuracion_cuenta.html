@@ -50,7 +50,7 @@
             <h2>Datos personales</h2>
             <p class="cuenta-tarjeta__subtitulo">Esta información se utiliza para identificar tus pedidos en tienda y web.</p>
 
-            <form method="post" action="{% url 'configuracion_cuenta' %}" class="cuenta-form">
+            <form method="post" action="{% url 'configuracion_cuenta' %}" class="cuenta-form" autocomplete="off">
               {% csrf_token %}
               <input type="hidden" name="accion" value="actualizar_perfil">
 
@@ -96,7 +96,7 @@
             <h2>Domicilio de despacho</h2>
             <p class="cuenta-tarjeta__subtitulo">Guarda tu dirección principal (calle, número, comuna y referencias) para agilizar tus pedidos con envío a domicilio.</p>
 
-            <form method="post" action="{% url 'configuracion_cuenta' %}" class="cuenta-form">
+            <form method="post" action="{% url 'configuracion_cuenta' %}" class="cuenta-form" autocomplete="off">
               {% csrf_token %}
               <input type="hidden" name="accion" value="actualizar_domicilio">
 
@@ -195,23 +195,23 @@
               <a href="{% url 'password_reset' %}" style="color: var(--terracota, #c85a32); font-weight: 600;">recupérala por correo</a>.
             </p>
 
-            <form method="post" action="{% url 'configuracion_cuenta' %}" class="cuenta-form">
+            <form method="post" action="{% url 'configuracion_cuenta' %}" class="cuenta-form" autocomplete="off">
               {% csrf_token %}
               <input type="hidden" name="accion" value="cambiar_contrasena">
 
               <div class="cuenta-form__grupo">
                 <label for="cfg_pass_actual">Contraseña actual</label>
-                <input type="password" id="cfg_pass_actual" name="password_actual" required>
+                <input type="password" id="cfg_pass_actual" name="password_actual" autocomplete="current-password" required>
               </div>
 
               <div class="cuenta-form__fila">
                 <div class="cuenta-form__grupo">
                   <label for="cfg_pass_nueva">Nueva contraseña</label>
-                  <input type="password" id="cfg_pass_nueva" name="password_nueva" required minlength="8">
+                  <input type="password" id="cfg_pass_nueva" name="password_nueva" autocomplete="new-password" required minlength="8">
                 </div>
                 <div class="cuenta-form__grupo">
                   <label for="cfg_pass_conf">Confirmar nueva contraseña</label>
-                  <input type="password" id="cfg_pass_conf" name="password_confirmar" required minlength="8">
+                  <input type="password" id="cfg_pass_conf" name="password_confirmar" autocomplete="new-password" required minlength="8">
                 </div>
               </div>
 
@@ -238,7 +238,7 @@
 </section>
 
 <dialog id="modalEliminarCuenta" class="confirmacion-modal" aria-labelledby="tituloEliminarCuenta">
-  <form method="post" action="{% url 'configuracion_cuenta' %}" class="confirmacion-modal__caja">
+  <form method="post" action="{% url 'configuracion_cuenta' %}" class="confirmacion-modal__caja" autocomplete="off">
     {% csrf_token %}
     <input type="hidden" name="accion" value="eliminar_cuenta">
     <div class="confirmacion-modal__cabecera">
@@ -248,7 +248,7 @@
       <p>Esta acción es irreversible. Perderás acceso a tu perfil y a tus puntos acumulados, aunque el respaldo contable de tus compras permanecerá registrado en la tienda.</p>
       <div class="cuenta-form__grupo" style="margin-top: 14px;">
         <label for="confirmar_password_eliminar">Ingresa tu contraseña para confirmar:</label>
-        <input type="password" id="confirmar_password_eliminar" name="confirmar_password_eliminar" required placeholder="Tu contraseña actual">
+        <input type="password" id="confirmar_password_eliminar" name="confirmar_password_eliminar" autocomplete="current-password" required placeholder="Tu contraseña actual">
       </div>
     </div>
     <div class="confirmacion-modal__pie">

@@ -67,6 +67,19 @@
 
           <!-- Título y Asunto (Negrita si es no leída) -->
           <div class="gmail-col-content">
+            {% if n.tipo == 'PRODUCTO' %}
+              {% if n.producto and n.producto.stock <= 0 or 'Sin Stock' in n.titulo %}
+                <span class="badge-severidad badge-severidad--agotado">Sin stock</span>
+              {% else %}
+                <span class="badge-severidad badge-severidad--critico">Stock crítico</span>
+              {% endif %}
+            {% elif n.tipo == 'INSUMO' %}
+              {% if n.insumo and n.insumo.stock_actual <= 0 or 'Sin Stock' in n.titulo %}
+                <span class="badge-severidad badge-severidad--agotado">Sin stock</span>
+              {% else %}
+                <span class="badge-severidad badge-severidad--critico">Stock mínimo</span>
+              {% endif %}
+            {% endif %}
             <span class="gmail-titulo">{{ n.titulo }}</span>
             <span class="gmail-mensaje">{{ n.mensaje }}</span>
           </div>

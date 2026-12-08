@@ -24,12 +24,8 @@ def obtener_transaccion_webpay():
     como versiones anteriores del SDK.
     """
     ambiente = getattr(settings, 'WEBPAY_AMBIENTE', 'INTEGRATION')
-    commerce_code = getattr(settings, 'WEBPAY_COMMERCE_CODE', '597055555532')
-    api_key = getattr(
-        settings,
-        'WEBPAY_API_KEY',
-        '579B532A7440BB0C9079DED94D31EA1615BACEB56610332264630D42D0A36B1C'
-    )
+    commerce_code = getattr(settings, 'WEBPAY_COMMERCE_CODE', '')
+    api_key = getattr(settings, 'WEBPAY_API_KEY', '')
 
     if hasattr(Transaction, 'build_for_integration'):
         if ambiente == 'INTEGRATION':

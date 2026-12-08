@@ -1,17 +1,6 @@
 /* ==========================================
-   MOTOR AJAX DEL CARRITO Y NOTIFICACIONES TOAST
+   MOTOR AJAX DEL CARRITO
    ========================================== */
-
-document.addEventListener('DOMContentLoaded', () => {
-  // Desvanecimiento de alertas iniciales cargadas por Django
-  const toasts = document.querySelectorAll('.notificacion-toast');
-  toasts.forEach((toast) => {
-    setTimeout(() => {
-      toast.classList.add('notificacion-toast--ocultando');
-      toast.addEventListener('transitionend', () => toast.remove());
-    }, 3500);
-  });
-});
 
 // Función para actualizar dinámicamente la insignia roja del header
 function actualizarInsigniaHeader(cantidadTotal) {
@@ -36,37 +25,6 @@ function actualizarInsigniaHeader(cantidadTotal) {
   }
 }
 
-// Función global para crear Toasts dinámicos en pantalla
-function mostrarToast(mensaje, tipo = 'success') {
-  let contenedor = document.getElementById('notificaciones-contenedor');
-  if (!contenedor) {
-    contenedor = document.createElement('div');
-    contenedor.id = 'notificaciones-contenedor';
-    contenedor.className = 'notificaciones-flotantes';
-    document.body.appendChild(contenedor);
-  }
-
-  const toast = document.createElement('div');
-  toast.className = `notificacion-toast notificacion-toast--${tipo}`;
-
-  const icono = tipo === 'success' ? '✓' : (tipo === 'error' ? '✕' : 'ℹ');
-  toast.innerHTML = `
-    <div class="notificacion-toast__contenido">
-      <span class="notificacion-toast__icono">${icono}</span>
-      <span class="notificacion-toast__texto"></span>
-    </div>
-    <button type="button" class="notificacion-toast__cerrar" onclick="this.parentElement.remove()">&times;</button>
-  `;
-  toast.querySelector('.notificacion-toast__texto').textContent = String(mensaje ?? '');
-
-  contenedor.appendChild(toast);
-
-  setTimeout(() => {
-    toast.classList.add('notificacion-toast--ocultando');
-    toast.addEventListener('transitionend', () => toast.remove());
-  }, 3200);
-}
-
 // Interceptor de formularios del Carrito (Fetch / AJAX)
 document.addEventListener('submit', async (e) => {
   const form = e.target;
@@ -87,45 +45,53 @@ document.addEventListener('submit', async (e) => {
       }
     });
 
-    if (!response.ok) throw new Error('Error en la solicitud.');
+    const data = await response.json().catch(() => ({}));
 
-    const data = await response.json();
-
-    if (data.ok) {
-      actualizarInsigniaHeader(data.cant_carrito);
-
-      const contenedores = document.querySelectorAll(`[data-producto-id="${data.producto_id}"]`);
-      contenedores.forEach(contenedor => {
-        actualizarControlCantidadHTML(contenedor, data.producto_id, data.cantidad_item);
-      });
-
-      const fila = document.querySelector(`tr[data-producto-fila="${data.producto_id}"]`);
-      if (fila) {
-        if (data.cantidad_item <= 0) {
-          fila.remove();
-        } else {
-          const tdCantidad = fila.querySelector('.item-cantidad');
-          if (tdCantidad) tdCantidad.childNodes[0].nodeValue = `${data.cantidad_item} `;
-
-          const tdSubtotal = fila.querySelector('.item-subtotal');
-          if (tdSubtotal) tdSubtotal.textContent = data.subtotal_item_clp;
-        }
+    if (!response.ok || !data.ok) {
+      if (typeof mostrarToast === 'function') {
+        mostrarToast(
+          data.error || data.mensaje || 'No se pudo actualizar el carrito.',
+          data.tipo_mensaje || 'error'
+        );
       }
-
-      const totalGeneralElem = document.querySelector('.compra__tabla tfoot strong, #carrito-total');
-      if (totalGeneralElem) {
-        totalGeneralElem.textContent = data.total_carrito_clp;
-      }
-
-      if (data.mensaje) {
-        mostrarToast(data.mensaje, data.tipo_mensaje || 'success');
-      }
-
-      // Lo que depende del carrito (horarios, restricciones, si se puede comprar) lo recalcula el servidor.
-      document.dispatchEvent(new CustomEvent('carrito:cambio', { detail: data }));
+      return;
     }
+
+    actualizarInsigniaHeader(data.cant_carrito);
+
+    const contenedores = document.querySelectorAll(`[data-producto-id="${data.producto_id}"]`);
+    contenedores.forEach(contenedor => {
+      actualizarControlCantidadHTML(contenedor, data.producto_id, data.cantidad_item);
+    });
+
+    const fila = document.querySelector(`tr[data-producto-fila="${data.producto_id}"]`);
+    if (fila) {
+      if (data.cantidad_item <= 0) {
+        fila.remove();
+      } else {
+        const tdCantidad = fila.querySelector('.item-cantidad');
+        if (tdCantidad) tdCantidad.childNodes[0].nodeValue = `${data.cantidad_item} `;
+
+        const tdSubtotal = fila.querySelector('.item-subtotal');
+        if (tdSubtotal) tdSubtotal.textContent = data.subtotal_item_clp;
+      }
+    }
+
+    const totalGeneralElem = document.querySelector('.compra__tabla tfoot strong, #carrito-total');
+    if (totalGeneralElem) {
+      totalGeneralElem.textContent = data.total_carrito_clp;
+    }
+
+    if (data.mensaje && typeof mostrarToast === 'function') {
+      mostrarToast(data.mensaje, data.tipo_mensaje || 'success');
+    }
+
+    document.dispatchEvent(new CustomEvent('carrito:cambio', { detail: data }));
   } catch (err) {
     console.error('Error procesando carrito:', err);
+    if (typeof mostrarToast === 'function') {
+      mostrarToast('Error de conexión al actualizar el carrito.', 'error');
+    }
   }
 });
 

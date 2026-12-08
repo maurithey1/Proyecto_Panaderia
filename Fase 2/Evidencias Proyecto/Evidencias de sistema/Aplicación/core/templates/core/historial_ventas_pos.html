@@ -4,6 +4,8 @@
 {% block titulo %}Historial de ventas{% endblock %}
 
 {% block contenido %}
+
+{% csrf_token %}
 <section class="historial" aria-labelledby="historial-titulo">
 
   <!-- ENCABEZADO: VENTAS DEL DÍA DEL CAJERO CONECTADO -->
@@ -55,7 +57,14 @@
               <td>{{ venta.fecha|date:"d/m/Y" }}</td>
               <td><time datetime="{{ venta.fecha|date:'c' }}">{{ venta.fecha|time:"H:i" }}</time></td>
               <td class="historial-tabla__productos" title="{{ venta.productos_resumen }}">{{ venta.productos_resumen }}</td>
-              <td class="historial-tabla__derecha">{{ venta.total|clp }}</td>
+              <td class="historial-tabla__derecha">
+                {% if venta.esta_anulada %}
+                  <span style="text-decoration: line-through; color: #8c7f77;">{{ venta.total|clp }}</span>
+                  <span class="historial-estado historial-estado--cancelado" style="display: inline-block; margin-left: 6px; font-size: 0.75rem; color: #b42318; background: #fef2f2; padding: 2px 6px; border-radius: 999px;">Anulada</span>
+                {% else %}
+                  {{ venta.total|clp }}
+                {% endif %}
+              </td>
               <td class="historial-tabla__centro">
                 <span class="historial-pago">
                   <svg class="icono" aria-hidden="true"><use href="{% if venta.medio_pago == 'Tarjeta' %}#i-tarjeta{% else %}#i-efectivo{% endif %}"/></svg>
@@ -122,8 +131,47 @@
     <div class="historial-modal__cuerpo" id="historial-modal-cuerpo" aria-live="polite">
       <p class="historial-modal__mensaje">Cargando…</p>
     </div>
-    <div class="historial-modal__pie">
-      <button type="button" class="historial-modal__cerrar" data-cerrar>Cerrar</button>
+    <div class="historial-modal__pie" style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 10px;">
+      <div id="historial-modal-acciones-pdf" style="display: none; align-items: center; flex-wrap: wrap; gap: 8px;">
+        <a id="historial-btn-ver-pdf" href="#" target="_blank" rel="noopener" class="boton boton--contorno">
+          Ver PDF
+        </a>
+        <a id="historial-btn-descargar-pdf" href="#" download class="boton boton--primario">
+          Descargar PDF
+        </a>
+        <button type="button" id="historial-btn-anular" class="boton boton--contorno"
+                style="display: none; color: #b42318; border-color: #f5c2c7; background: #fef2f2;">
+          Anular venta
+        </button>
+      </div>
+      <button type="button" class="historial-modal__cerrar" data-cerrar style="margin-left: auto;">Cerrar</button>
+    </div>
+  </div>
+</dialog>
+
+<!-- MODAL DE CONFIRMACIÓN PARA ANULAR VENTA (reemplaza window.confirm) -->
+<dialog class="confirmacion-modal" id="historial-modal-confirmar" aria-labelledby="historial-confirmar-titulo">
+  <div class="confirmacion-modal__caja">
+    <div class="confirmacion-modal__cabecera">
+      <h2 class="confirmacion-modal__titulo" id="historial-confirmar-titulo" tabindex="-1">
+        ¿Anular venta <span id="historial-confirmar-numero" class="historial-cifra"></span>?
+      </h2>
+    </div>
+    <div class="confirmacion-modal__cuerpo">
+      <p>Vas a anular este comprobante del turno actual por un monto de:</p>
+      <p class="confirmacion-modal__monto" id="historial-confirmar-monto">$0</p>
+      <p class="confirmacion-modal__nota">
+        Se restituirá el stock de los productos al inventario, se revertirán los puntos asociados y la venta dejará de sumar en los totales y reportes.
+      </p>
+      <p class="confirmacion-modal__error" id="historial-confirmar-error" role="alert" hidden></p>
+    </div>
+    <div class="confirmacion-modal__pie">
+      <button type="button" class="confirmacion-modal__boton confirmacion-modal__boton--secundario" id="historial-confirmar-cancelar">
+        Cancelar
+      </button>
+      <button type="button" class="confirmacion-modal__boton confirmacion-modal__boton--peligro" id="historial-confirmar-aceptar">
+        Sí, anular venta
+      </button>
     </div>
   </div>
 </dialog>

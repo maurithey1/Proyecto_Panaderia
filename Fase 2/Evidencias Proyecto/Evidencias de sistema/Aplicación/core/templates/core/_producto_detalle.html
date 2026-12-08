@@ -28,7 +28,7 @@
       {% if p.stock <= 0 %}
         <strong>Agotado</strong>
       {% else %}
-        <strong>Stock:</strong> {{ p.stock }}
+        <strong>Stock:</strong> {{ p.stock|floatformat:"-2" }}
         {% if p.unidad_medida == "kg" %}kg{% else %}unidad{{ p.stock|pluralize:"es" }}{% endif %}
         {% if p.stock <= p.stock_critico %}<span class="tarjeta__aviso">Quedan pocas</span>{% endif %}
       {% endif %}

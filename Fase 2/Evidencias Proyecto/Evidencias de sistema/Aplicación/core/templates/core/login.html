@@ -52,7 +52,7 @@
           <svg class="icono"><use href="#i-espiga"/></svg>
         </span>
 
-        <form method="POST" action="{% url 'login' %}" class="login-form">
+        <form method="POST" action="{% url 'login' %}" class="login-form" autocomplete="off">
           {% csrf_token %}
           {% if next %}
             <input type="hidden" name="next" value="{{ next }}">
@@ -65,8 +65,10 @@
               id="id_username" 
               name="username" 
               class="entrada" 
-              placeholder="ejemplo@correo.cl" 
-              autocomplete="username" 
+              placeholder="ejemplo@correo.cl"
+              autocomplete="off"
+              readonly
+              onfocus="this.removeAttribute('readonly');"
               required 
               autofocus
             >
@@ -80,7 +82,7 @@
               name="password" 
               class="entrada" 
               placeholder="••••••••" 
-              autocomplete="current-password" 
+              autocomplete="new-password" 
               required
             >
           </div>

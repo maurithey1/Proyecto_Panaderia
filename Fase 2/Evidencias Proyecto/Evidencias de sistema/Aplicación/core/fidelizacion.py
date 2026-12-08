@@ -190,3 +190,73 @@ def reaplicar_canje_si_reactivado(pedido):
         cuenta.puntos_acumulados -= descuento_real
         cuenta.save(update_fields=['puntos_acumulados', 'fecha_actualizacion'])
         devolucion.delete()
+
+def revertir_puntos_venta_anulada(pedido):
+    """Revierte en MovimientoPuntos los puntos canjeados y ganados al anular una venta."""
+    if not pedido.cliente_id:
+        return {'devueltos': 0, 'deducidos': 0}
+
+    etiqueta_origen = (
+        f"Venta POS #{pedido.pk}"
+        if pedido.canal in ('PRESENCIAL', 'POS')
+        else f"Pedido Web #{pedido.pk}"
+    )
+
+    with transaction.atomic():
+        cuenta = obtener_cuenta_puntos(pedido.cliente, bloquear=True)
+        devueltos = 0
+        deducidos = 0
+        hubo_cambios = False
+
+        # 1. Reintegrar puntos que el cliente canjeó en esta venta
+        mov_canje = MovimientoPuntos.objects.filter(pedido=pedido, tipo='CANJE').first()
+        pts_canjeados = int(pedido.puntos_canjeados or (abs(mov_canje.puntos) if mov_canje else 0))
+        if (
+            pts_canjeados > 0
+            and mov_canje is not None
+            and not MovimientoPuntos.objects.filter(pedido=pedido, tipo='DEVOLUCION_CANJE').exists()
+        ):
+            cuenta.puntos_acumulados += pts_canjeados
+            devueltos = pts_canjeados
+            hubo_cambios = True
+            MovimientoPuntos.objects.create(
+                cliente=pedido.cliente,
+                pedido=pedido,
+                tipo='DEVOLUCION_CANJE',
+                puntos=pts_canjeados,
+                saldo_resultante=cuenta.puntos_acumulados,
+                descripcion=f"Reintegro de {pts_canjeados} pts por anulación de {etiqueta_origen}",
+            )
+
+        # 2. Deducir puntos que el cliente ganó por esta venta
+        mov_acum = MovimientoPuntos.objects.filter(pedido=pedido, tipo='ACUMULACION').first()
+        pts_ganados = int(pedido.puntos_ganados or (mov_acum.puntos if mov_acum else 0))
+        if (
+            pts_ganados > 0
+            and mov_acum is not None
+            and not MovimientoPuntos.objects.filter(pedido=pedido, tipo='AJUSTE').exists()
+        ):
+            deduccion = min(pts_ganados, cuenta.puntos_acumulados)
+            if deduccion > 0:
+                cuenta.puntos_acumulados -= deduccion
+                deducidos = deduccion
+                hubo_cambios = True
+
+            nota_saldo = (
+                ""
+                if deduccion == pts_ganados
+                else f" (de {pts_ganados} pts otorgados; saldo disponible ajustado a 0)"
+            )
+            MovimientoPuntos.objects.create(
+                cliente=pedido.cliente,
+                pedido=pedido,
+                tipo='AJUSTE',
+                puntos=-deduccion,
+                saldo_resultante=cuenta.puntos_acumulados,
+                descripcion=f"Reversión de {deduccion} pts acumulados por anulación de {etiqueta_origen}{nota_saldo}",
+            )
+
+        if hubo_cambios:
+            cuenta.save(update_fields=['puntos_acumulados', 'fecha_actualizacion'])
+
+        return {'devueltos': devueltos, 'deducidos': deducidos}

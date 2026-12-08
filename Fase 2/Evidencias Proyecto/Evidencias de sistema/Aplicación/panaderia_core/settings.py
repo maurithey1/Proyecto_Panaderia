@@ -31,11 +31,8 @@ DEBUG = os.getenv('DEBUG', 'False').lower() in ('true', '1', 't')
 # La clave secreta debe definirse en .env; solo se permite respaldo temporal en modo desarrollo (DEBUG=True)
 SECRET_KEY = os.getenv('SECRET_KEY')
 if not SECRET_KEY:
-    if DEBUG:
-        SECRET_KEY = 'django-insecure-dev-only-local-panaderia'
-    else:
-        raise ImproperlyConfigured('La variable de entorno SECRET_KEY es obligatoria en producción.')
-elif not DEBUG and SECRET_KEY.startswith('django-insecure-'):
+    raise ImproperlyConfigured('La variable de entorno SECRET_KEY es obligatoria. Defínela en el archivo .env.')
+if not DEBUG and SECRET_KEY.startswith('django-insecure-'):
     raise ImproperlyConfigured('No está permitido usar una SECRET_KEY insegura en producción.')
 
 ALLOWED_HOSTS = os.getenv('ALLOWED_HOSTS', 'localhost,127.0.0.1').split(',')
@@ -102,7 +99,7 @@ DATABASES = {
         'ENGINE': 'django.db.backends.mysql',
         'NAME': os.getenv('DB_NAME', 'panaderia_db'),
         'USER': os.getenv('DB_USER', 'root'),
-        'PASSWORD': os.getenv('DB_PASSWORD', 'TuPassword'),
+        'PASSWORD': os.getenv('DB_PASSWORD', ''),
         'HOST': os.getenv('DB_HOST', 'localhost'),
         'PORT': os.getenv('DB_PORT', '3306'),
         'OPTIONS': db_options,
@@ -168,8 +165,8 @@ PASSWORD_RESET_TIMEOUT = 900
 # ==========================================
 # Entorno de pruebas (Sandbox / Integración) o Producción
 WEBPAY_AMBIENTE = os.getenv('WEBPAY_AMBIENTE', 'INTEGRATION')
-WEBPAY_COMMERCE_CODE = os.getenv('WEBPAY_COMMERCE_CODE', '597055555532')
-WEBPAY_API_KEY = os.getenv('WEBPAY_API_KEY', '579B532A7440BB0C9079DED94D31EA1615BACEB56610332264630D42D0A36B1C')
+WEBPAY_COMMERCE_CODE = os.getenv('WEBPAY_COMMERCE_CODE', '')
+WEBPAY_API_KEY = os.getenv('WEBPAY_API_KEY', '')
 
 # ==========================================
 # CONFIGURACIÓN SERVIDOR SMTP (django.core.mail)

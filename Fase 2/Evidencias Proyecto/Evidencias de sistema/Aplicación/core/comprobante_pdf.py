@@ -205,6 +205,15 @@ def generar_comprobante_pdf(pedido, tienda=None):
     telefono_tienda = tienda.get('telefono', '')
     correo_tienda = tienda.get('correo', '')
 
+    es_anulado = getattr(pedido, 'estado', '') == 'CANCELADO'
+    estilo_estado_header = ParagraphStyle(
+        'EstadoHeaderPdf',
+        parent=estilo_estado_demostracion,
+        alignment=TA_RIGHT,
+        textColor=colors.HexColor('#B42318') if es_anulado else color_secundario,
+    )
+    texto_estado_header = "COMPROBANTE ANULADO" if es_anulado else "Comprobante de compra"
+
     datos_cabecera = [
         [
             Paragraph(f"<b>{html.escape(nombre_tienda)}</b>", estilo_nombre_tienda),
@@ -220,7 +229,7 @@ def generar_comprobante_pdf(pedido, tienda=None):
                 f"Teléfono: {html.escape(telefono_tienda)} | Correo: {html.escape(correo_tienda)}",
                 estilo_subtitulo_tienda,
             ),
-            Paragraph("Comprobante de compra", estilo_estado_demostracion),
+            Paragraph(texto_estado_header, estilo_estado_header),
         ],
     ]
     tabla_cabecera = Table(datos_cabecera, colWidths=[332, 200])
@@ -238,6 +247,32 @@ def generar_comprobante_pdf(pedido, tienda=None):
     # Línea decorativa
     elementos.append(HRFlowable(width="100%", thickness=1.5, color=color_primario, spaceBefore=4, spaceAfter=14))
 
+    # Banner visible cuando el pedido fue anulado (CP-083)
+    if es_anulado:
+        estilo_banner_anulado = ParagraphStyle(
+            'BannerAnulado',
+            parent=estilos['Normal'],
+            fontName='Helvetica-Bold',
+            fontSize=10,
+            leading=13,
+            alignment=TA_CENTER,
+            textColor=colors.HexColor('#B42318'),
+        )
+        banner_anulado = Table(
+            [[Paragraph("VENTA ANULADA — Este comprobante corresponde a una operación anulada y no suma en caja.", estilo_banner_anulado)]],
+            colWidths=[532],
+        )
+        banner_anulado.setStyle(TableStyle([
+            ('BACKGROUND', (0, 0), (-1, -1), colors.HexColor('#FEF2F2')),
+            ('BOX', (0, 0), (-1, -1), 1, colors.HexColor('#F5C2C7')),
+            ('TOPPADDING', (0, 0), (-1, -1), 8),
+            ('BOTTOMPADDING', (0, 0), (-1, -1), 8),
+            ('LEFTPADDING', (0, 0), (-1, -1), 10),
+            ('RIGHTPADDING', (0, 0), (-1, -1), 10),
+        ]))
+        elementos.append(banner_anulado)
+        elementos.append(Spacer(1, 12))
+
     # Metadatos del pedido
     try:
         fecha_dt = timezone.localtime(pedido.fecha)
@@ -246,6 +281,7 @@ def generar_comprobante_pdf(pedido, tienda=None):
     fecha_formateada = fecha_dt.strftime('%d/%m/%Y %H:%M')
 
     metodo_pago_texto = pedido.pago.metodo if (hasattr(pedido, 'pago') and pedido.pago and pedido.pago.metodo) else "Confirmado"
+    estado_texto = "Cancelado (Anulado)" if es_anulado else pedido.get_estado_display()
 
     filas_meta = [
         [
@@ -256,14 +292,22 @@ def generar_comprobante_pdf(pedido, tienda=None):
         ],
         [
             Paragraph("Estado del pedido", estilo_etiqueta_meta),
-            Paragraph(html.escape(pedido.get_estado_display()), estilo_valor_meta),
+            Paragraph(html.escape(estado_texto), estilo_valor_meta),
             Paragraph("Tipo de entrega", estilo_etiqueta_meta),
             Paragraph(html.escape(pedido.get_tipo_entrega_display()), estilo_valor_meta),
         ],
     ]
 
-    # Información de retiro o despacho
-    if pedido.tipo_entrega == 'RETIRO':
+    # Información de modalidad POS, retiro o despacho
+    es_venta_pos = getattr(pedido, 'canal', '') in ('POS', 'PRESENCIAL')
+    if es_venta_pos:
+        filas_meta.append([
+            Paragraph("Modalidad", estilo_etiqueta_meta),
+            Paragraph("Venta presencial en Caja", estilo_valor_meta),
+            Paragraph("Método de pago", estilo_etiqueta_meta),
+            Paragraph(html.escape(metodo_pago_texto), estilo_valor_meta),
+        ])
+    elif pedido.tipo_entrega == 'RETIRO':
         lugar_retiro = f"{direccion_tienda}, {comuna_tienda}"
         filas_meta.append([
             Paragraph("Retiro en", estilo_etiqueta_meta),
@@ -320,11 +364,35 @@ def generar_comprobante_pdf(pedido, tienda=None):
 
     for detalle in pedido.detalles.all():
         nombre_prod = detalle.producto.nombre if detalle.producto else "Producto"
+        if detalle.producto and detalle.producto.unidad_medida == 'kg':
+            cant_texto = f"{format(detalle.cantidad.normalize(), 'f').replace('.', ',')} kg"
+        else:
+            cant_texto = str(int(detalle.cantidad))
+
         filas_tabla.append([
             Paragraph(html.escape(nombre_prod), estilo_td_izq),
-            Paragraph(str(detalle.cantidad), estilo_td_centro),
+            Paragraph(cant_texto, estilo_td_centro),
             Paragraph(formatear_clp(detalle.precio_unitario), estilo_td_der),
             Paragraph(formatear_clp(detalle.subtotal), estilo_td_der),
+        ])
+
+    fin_productos_idx = len(filas_tabla)
+    filas_span_extra = []
+
+    if getattr(pedido, 'puntos_canjeados', 0) > 0:
+        filas_span_extra.append(len(filas_tabla))
+        filas_tabla.append([
+            Paragraph("Subtotal", estilo_td_izq),
+            "",
+            "",
+            Paragraph(formatear_clp(pedido.subtotal_bruto), estilo_td_der),
+        ])
+        filas_span_extra.append(len(filas_tabla))
+        filas_tabla.append([
+            Paragraph(f"Descuento por puntos ({pedido.puntos_canjeados} pts)", estilo_td_izq),
+            "",
+            "",
+            Paragraph(f"-{formatear_clp(pedido.descuento_puntos)}", estilo_td_der),
         ])
 
     # Fila de Total
@@ -352,8 +420,12 @@ def generar_comprobante_pdf(pedido, tienda=None):
         ('INNERGRID', (0, 0), (-1, total_idx - 1), 0.5, color_borde),
     ]
 
-    # Fondo alternado en filas de productos
-    for i in range(1, total_idx):
+    # Combinar columnas en filas opcionales de subtotal y descuento por puntos
+    for idx_extra in filas_span_extra:
+        estilo_tabla_prod.append(('SPAN', (0, idx_extra), (2, idx_extra)))
+
+    # Fondo alternado solo en filas de productos
+    for i in range(1, fin_productos_idx):
         if i % 2 == 0:
             estilo_tabla_prod.append(('BACKGROUND', (0, i), (-1, i), colors.HexColor('#FAF7F2')))
 
@@ -370,7 +442,7 @@ def generar_comprobante_pdf(pedido, tienda=None):
     elementos.append(Spacer(1, 4))
     fecha_generacion = timezone.localtime(timezone.now()).strftime('%d/%m/%Y a las %H:%M')
     elementos.append(Paragraph(
-        f"Documento generado el {fecha_generacion} a través del sistema web.",
+        f"Documento generado el {fecha_generacion} a través del sistema.",
         ParagraphStyle('FechaGen', parent=estilo_pie, fontSize=7, textColor=colors.HexColor('#999999'))
     ))
 

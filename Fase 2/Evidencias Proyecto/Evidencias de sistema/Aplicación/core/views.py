@@ -5,7 +5,7 @@ import json
 import csv
 import os
 from datetime import datetime, timedelta
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from django.shortcuts import render, redirect, get_object_or_404
 from django.contrib.auth import authenticate, login, logout, update_session_auth_hash
 from django.contrib.auth.decorators import login_required
@@ -41,6 +41,7 @@ from .fidelizacion import (
     calcular_maximo_canje,
     calcular_puntos_ganados,
     obtener_cuenta_puntos,
+    revertir_puntos_venta_anulada,
 )
 from .models import (
     Categoria, Cliente, Cajero, Caja, DetallePedido, Insumo, Pago, Pedido, Producto,
@@ -61,6 +62,12 @@ from .zona_despacho import leer_coordenadas, punto_en_zona
 from .comprobante_pdf import generar_comprobante_pdf
 from .orden_compra_pdf import generar_orden_compra_pdf
 from .cotizaciones import comparar_cotizaciones as calcular_comparacion, limitar_sacos, tabla_comparativa_insumos
+from .reporte_excel import (
+    generar_libro_excel_kpis,
+    sanear_celda_exportacion,
+    SinDatosExportacion,
+    RangoFechasInvalido,
+)
 from . import mercado
 
 # ==========================================
@@ -105,7 +112,7 @@ def inicio(request):
                     'detallepedido__cantidad',
                     filter=Q(detallepedido__pedido__estado__in=estados_validos),
                 ),
-                0,
+                Decimal('0'),
             )
         )
         .order_by('-vendidos', 'nombre')[:PRODUCTOS_DESTACADOS]
@@ -219,21 +226,27 @@ def pedir(request):
 @login_required
 def mis_pedidos(request):
     """Muestra el historial de compras y pedidos realizados por el cliente autenticado."""
+    if getattr(request.user, 'es_administrador', False):
+        messages.info(request, 'Las cuentas de administrador no tienen historial de compras de cliente.')
+        return redirect('inicio_admin')
+    if getattr(request.user, 'es_cajero', False):
+        messages.info(request, 'Las cuentas de cajero no tienen historial de compras de cliente.')
+        return redirect('inicio_cajero')
+
     _expirar_pedidos_webpay_vencidos()
 
     cliente = getattr(request.user, 'perfil_cliente', None)
-    
     if not cliente:
-        pedidos = Pedido.objects.none()
+        pedidos_qs = Pedido.objects.none()
     else:
-        pedidos = (
+        pedidos_qs = (
             Pedido.objects.filter(cliente=cliente)
             .prefetch_related('detalles__producto')
             .select_related('pago')
             .order_by('-fecha')
         )
 
-    return render(request, 'core/mis_pedidos.html', {'pedidos': pedidos})
+    return render(request, 'core/mis_pedidos.html', {'pedidos': pedidos_qs})
 
 
 @login_required
@@ -306,6 +319,10 @@ def configuracion_cuenta(request):
 
             if Usuario.objects.filter(email__iexact=email).exclude(pk=usuario.pk).exists():
                 messages.error(request, 'Ese correo electrónico ya está asociado a otra cuenta.')
+                return redirect(f"{reverse('configuracion_cuenta')}?seccion=perfil")
+
+            if not validar_telefono_chileno(telefono):
+                messages.error(request, 'Ingresa un teléfono válido de 9 dígitos (ej: +56 9 1234 5678).')
                 return redirect(f"{reverse('configuracion_cuenta')}?seccion=perfil")
 
             usuario.username = username
@@ -536,6 +553,17 @@ def carrito(request):
     agenda = dias_de_retiro(turnos_por_producto=turnos_por_producto)
     sin_horas_por_productos = bool(turnos_por_producto) and not agenda and bool(dias_de_retiro())
 
+    productos_agotados = [
+        item['producto'].nombre
+        for item in items
+        if item['producto'].stock <= 0
+    ]
+    productos_stock_parcial = [
+        f"{item['producto'].nombre} (disponible: {int(item['producto'].stock) if item['producto'].unidad_medida != 'kg' else item['producto'].stock})"
+        for item in items
+        if 0 < item['producto'].stock < item['cantidad']
+    ]
+
     return render(request, 'core/carrito.html', {
         'items': items,
         'total': total,
@@ -543,9 +571,9 @@ def carrito(request):
         'retiro_dias': agenda,
         'restricciones': restricciones,
         'sin_horas_por_productos': sin_horas_por_productos,
-        'carrito_tiene_stock': all(
-            item['cantidad'] <= item['producto'].stock for item in items
-        ),
+        'carrito_tiene_stock': not productos_agotados and not productos_stock_parcial,
+        'productos_agotados': productos_agotados,
+        'productos_stock_parcial': productos_stock_parcial,
         'es_cliente_fidelizacion': es_cliente_fidelizacion,
         'puntos_disponibles': puntos_disponibles,
         'info_canje': info_canje,
@@ -590,15 +618,23 @@ def quitar_del_carrito(request, producto_id):
 
 @require_POST
 def finalizar_compra(request):
-    """Compra de demostración: crea pedido, detalle y pago simulado, y descuenta el stock."""
-    if request.user.is_authenticated and getattr(request.user, 'es_administrador', False):
-        messages.warning(request, 'Modo Vista Previa: las compras reales están deshabilitadas para cuentas de administrador.')
+    """Crea el pedido pendiente, descuenta el stock e inicia el pago con Webpay Plus."""
+    if request.user.is_authenticated and (
+        getattr(request.user, 'es_administrador', False)
+        or getattr(request.user, 'es_cajero', False)
+    ):
+        messages.warning(request, 'Modo Vista Previa: las compras reales están deshabilitadas para personal interno del sistema.')
         return redirect('carrito')
-    
+
     _expirar_pedidos_webpay_vencidos()
     carrito_sesion = request.session.get('carrito', {})
     if not isinstance(carrito_sesion, dict) or not carrito_sesion:
         messages.error(request, 'Tu carrito está vacío.')
+        return redirect('carrito')
+
+    metodo_pago = request.POST.get('metodo_pago', 'WEBPAY').strip().upper()
+    if metodo_pago != 'WEBPAY':
+        messages.error(request, 'Selecciona un método de pago válido.')
         return redirect('carrito')
 
     tipo_entrega = request.POST.get('tipo_entrega', 'RETIRO')
@@ -701,16 +737,27 @@ def finalizar_compra(request):
             messages.error(request, 'Uno o más productos ya no están disponibles.')
             return redirect('carrito')
 
-        faltantes = [
+        agotados = [
             producto.nombre
             for producto in productos
-            if producto.stock < cantidades[producto.pk]
+            if producto.stock <= 0
         ]
-        if faltantes:
-            messages.error(
-                request,
-                'Stock insuficiente para: ' + ', '.join(faltantes) + '. Revisa tu carrito.',
-            )
+        insuficientes = [
+            producto.nombre
+            for producto in productos
+            if 0 < producto.stock < cantidades[producto.pk]
+        ]
+        if agotados or insuficientes:
+            partes_msg = []
+            if agotados:
+                partes_msg.append(
+                    'Sin stock disponible (agotado): ' + ', '.join(agotados) + '. Quítalo de tu carrito para continuar.'
+                )
+            if insuficientes:
+                partes_msg.append(
+                    'Stock insuficiente para: ' + ', '.join(insuficientes) + '. Ajusta la cantidad en tu carrito.'
+                )
+            messages.error(request, ' '.join(partes_msg))
             return redirect('carrito')
 
         total = sum(
@@ -721,12 +768,9 @@ def finalizar_compra(request):
         if request.user.is_authenticated:
             cliente = Cliente.objects.filter(user=request.user).first()
 
-        metodo_pago = request.POST.get('metodo_pago', 'SIMULADO')
-        es_webpay = (metodo_pago == 'WEBPAY')
-
         pedido = Pedido.objects.create(
             cliente=cliente,
-            estado='PENDIENTE' if es_webpay else 'PAGADO',
+            estado='PENDIENTE',
             canal='WEB',
             tipo_entrega=tipo_entrega,
             direccion_despacho=direccion_final,
@@ -748,31 +792,6 @@ def finalizar_compra(request):
 
         if puntos_a_canjear > 0 and cliente:
             aplicar_canje_en_pedido(pedido, puntos_a_canjear)
-
-        if not es_webpay:
-            Pago.objects.create(
-                pedido=pedido,
-                monto=pedido.total,
-                metodo='Simulación (sin cobro real)',
-                estado='SIMULADO',
-                codigo_autorizacion=f'DEMO-{pedido.pk:08d}',
-            )
-            pts_ganados = acreditar_puntos_pedido(pedido)
-            request.session['carrito'] = {}
-            boletas = request.session.get('boletas_simuladas', [])
-            if not isinstance(boletas, list):
-                boletas = []
-            boletas.append(pedido.pk)
-            request.session['boletas_simuladas'] = boletas
-
-            detalle_pts = []
-            if pedido.puntos_canjeados > 0:
-                detalle_pts.append(f"canjeaste {pedido.puntos_canjeados} pts (-{clp(pedido.descuento_puntos)})")
-            if pts_ganados > 0:
-                detalle_pts.append(f"acumulaste +{pts_ganados} pts")
-            extra_msg = f" ({', '.join(detalle_pts)})" if detalle_pts else ""
-            messages.success(request, f'¡Compra completada con éxito! Comprobante N° {pedido.pk}.{extra_msg}')
-            return redirect('comprobante_pedido', pedido_id=pedido.pk)
 
         pago = Pago.objects.create(
             pedido=pedido,
@@ -967,11 +986,57 @@ def webpay_confirmar(request):
     tbk_token = request.POST.get('TBK_TOKEN') or request.GET.get('TBK_TOKEN')
     tbk_orden_compra = request.POST.get('TBK_ORDEN_COMPRA') or request.GET.get('TBK_ORDEN_COMPRA')
 
-    # Recuperar ID de pedido desde session o token
+    # Recuperar IDs de pedido y token desde la sesión
     pedido_id_session = request.session.get('webpay_pedido_id')
+    ultimo_pedido_id = request.session.get('webpay_ultimo_pedido_id')
+    ultimo_token = request.session.get('webpay_token')
+
+    # 0. Reconocer recarga de una transacción ya aprobada (evita re-confirmar en Transbank o dar error)
+    if not tbk_token and not tbk_orden_compra:
+        pedido_ya_procesado = None
+        if ultimo_pedido_id and (not token_ws or ultimo_token == token_ws):
+            pedido_ya_procesado = Pedido.objects.filter(
+                pk=ultimo_pedido_id,
+                estado__in=['PAGADO', 'PREPARACION', 'LISTO', 'ENTREGADO'],
+            ).first()
+
+        if pedido_ya_procesado:
+            request.session['carrito'] = {}
+            request.session.pop('webpay_pedido_id', None)
+            boletas = request.session.get('boletas_simuladas', [])
+            if not isinstance(boletas, list):
+                boletas = []
+            if pedido_ya_procesado.pk not in boletas:
+                boletas.append(pedido_ya_procesado.pk)
+            request.session['boletas_simuladas'] = boletas
+
+            messages.info(
+                request,
+                f'Esta transacción ya fue procesada anteriormente (Venta N° {pedido_ya_procesado.pk}). '
+                'No se creó un pedido duplicado ni se descontó stock nuevamente.'
+            )
+            if (
+                pedido_ya_procesado.canal in ('POS', 'PRESENCIAL')
+                or getattr(request.user, 'es_cajero', False)
+                or getattr(request.user, 'es_administrador', False)
+            ):
+                return redirect('inicio_cajero')
+            return redirect('comprobante_pedido', pedido_id=pedido_ya_procesado.pk)
+
+    def _restaurar_carrito_si_vacio(pedido_obj):
+        if pedido_obj and getattr(pedido_obj, 'canal', None) == 'WEB':
+            if not request.session.get('carrito'):
+                carrito_recuperado = {}
+                for det in pedido_obj.detalles.all():
+                    cant = int(det.cantidad)
+                    if cant > 0:
+                        carrito_recuperado[str(det.producto_id)] = cant
+                if carrito_recuperado:
+                    request.session['carrito'] = carrito_recuperado
 
     # Helper interno para determinar si redirigir al Terminal POS o al Carrito Web
     def _redirigir_segun_origen(pedido_obj=None, mensaje="", tipo_msg="warning"):
+        _restaurar_carrito_si_vacio(pedido_obj)
         if mensaje:
             if tipo_msg == 'error':
                 messages.error(request, mensaje)
@@ -1006,7 +1071,7 @@ def webpay_confirmar(request):
         request.session.pop('webpay_pedido_id', None)
         return _redirigir_segun_origen(
             pedido,
-            'El pago no se completó en Webpay. Se canceló la operación y el stock reservado ha vuelto al inventario.',
+            'El pago no se completó en Webpay. Se canceló la operación, el stock reservado volvió al inventario y puedes intentarlo de nuevo.',
             'warning'
         )
 
@@ -1015,14 +1080,14 @@ def webpay_confirmar(request):
         pedido_id = None
         if tbk_orden_compra.startswith('ORD-'):
             pedido_id = _entero_o_none(tbk_orden_compra[len('ORD-'):])
-        if not pedido_id:
-            pedido_id = pedido_id_session
 
-        pedido = Pedido.objects.filter(pk=pedido_id, estado='PENDIENTE').first() if pedido_id else None
-        if pedido:
-            pedidos.cancelar_pendiente(pedido.pk, 'EXPIRADO')
-        
-        request.session.pop('webpay_pedido_id', None)
+        pedido = None
+        if pedido_id and pedido_id_session == pedido_id:
+            pedido = Pedido.objects.filter(pk=pedido_id, estado='PENDIENTE').first()
+            if pedido:
+                pedidos.cancelar_pendiente(pedido.pk, 'EXPIRADO')
+            request.session.pop('webpay_pedido_id', None)
+
         return _redirigir_segun_origen(
             pedido,
             'Se agotó el tiempo límite para pagar en Webpay. La compra fue anulada y el stock está disponible.',
@@ -1081,6 +1146,8 @@ def webpay_confirmar(request):
         if resultado in (pedidos.PAGADO, pedidos.YA_PAGADO, pedidos.REACTIVADO):
             request.session['carrito'] = {}
             request.session.pop('webpay_pedido_id', None)
+            request.session['webpay_ultimo_pedido_id'] = pedido.pk
+            request.session['webpay_token'] = token_ws
 
             boletas = request.session.get('boletas_simuladas', [])
             if not isinstance(boletas, list):
@@ -1089,7 +1156,17 @@ def webpay_confirmar(request):
                 boletas.append(pedido.pk)
             request.session['boletas_simuladas'] = boletas
 
-            messages.success(request, f'¡Pago aprobado con éxito en Webpay! Venta N° {pedido.pk} realizada. Autorización: {cod_autorizacion}')
+            if resultado == pedidos.YA_PAGADO:
+                messages.info(
+                    request,
+                    f'Esta transacción ya fue procesada anteriormente (Venta N° {pedido.pk}). '
+                    'No se creó un pedido duplicado ni se descontó stock nuevamente.'
+                )
+            else:
+                messages.success(
+                    request,
+                    f'¡Pago aprobado con éxito en Webpay! Venta N° {pedido.pk} realizada. Autorización: {cod_autorizacion}'
+                )
             
             # Si la venta se hizo desde la Terminal POS, vuelve a la Terminal del Cajero
             if pedido.canal in ('POS', 'PRESENCIAL') or getattr(request.user, 'es_cajero', False) or getattr(request.user, 'es_administrador', False):
@@ -1101,7 +1178,11 @@ def webpay_confirmar(request):
         reembolsado = _reembolsar_pago(tx, pedido.pk, token_ws, monto)
         request.session.pop('webpay_pedido_id', None)
         motivo = 'El tiempo del pedido venció' if resultado == pedidos.SIN_STOCK else 'El monto no coincide'
-        msg_final = f'{motivo}. Se devolvió el pago automáticamente.' if reembolsado else f'{motivo}. Contacta soporte con la Orden N° {pedido.pk}.'
+        msg_final = (
+            f'{motivo}. Te devolvimos el pago automáticamente.'
+            if reembolsado
+            else f'{motivo}. No pudimos completar la devolución automática: contacta soporte con la Orden N° {pedido.pk}.'
+        )
         return _redirigir_segun_origen(pedido, msg_final, 'warning' if reembolsado else 'error')
 
     # 5. Pago Rechazado por Transbank / Banco
@@ -1113,69 +1194,80 @@ def webpay_confirmar(request):
         'error'
     )
 
+def _redirigir_comprobante_denegado(request):
+    messages.error(request, 'No tienes acceso a este comprobante o el pedido no existe.')
+    if request.user.is_authenticated:
+        if getattr(request.user, 'es_administrador', False):
+            return redirect('inicio_admin')
+        if getattr(request.user, 'es_cajero', False):
+            return redirect('inicio_cajero')
+        return redirect('mis_pedidos')
+    return redirect('inicio')
+
+
+def _puede_ver_comprobante(request, pedido):
+    """
+    Reglas de acceso al comprobante (HTML y PDF):
+    - Personal interno (cajero/administrador): puede ver cualquier comprobante.
+    - Usuario autenticado: solo pedidos asociados a su propio perfil de cliente
+      (nunca pedidos de otros clientes ni compras anónimas/invitado).
+    - Invitado (no autenticado): solo pedidos sin cliente asignado cuyo ID esté
+      en `boletas_simuladas` dentro de su sesión actual.
+    """
+    if request.user.is_authenticated:
+        if getattr(request.user, 'es_cajero', False) or getattr(request.user, 'es_administrador', False):
+            return True
+        return bool(pedido.cliente_id and pedido.cliente.user_id == request.user.id)
+
+    boletas = request.session.get('boletas_simuladas', [])
+    return (
+        pedido.cliente_id is None
+        and isinstance(boletas, list)
+        and pedido.pk in boletas
+    )
+
 
 def comprobante_pedido(request, pedido_id):
     """
     Muestra la página con el comprobante formal de la compra o pedido realizado.
     """
-    boletas = request.session.get('boletas_simuladas', [])
-    autorizada = isinstance(boletas, list) and pedido_id in boletas
-    if not autorizada and request.user.is_authenticated:
-        autorizada = Pedido.objects.filter(
-            pk=pedido_id,
-            cliente__user=request.user,
-        ).exists()
-    if not autorizada and (getattr(request.user, 'es_cajero', False) or getattr(request.user, 'es_administrador', False)):
-        autorizada = True
+    pedido = (
+        Pedido.objects.prefetch_related('detalles__producto')
+        .select_related('pago', 'cliente')
+        .filter(pk=pedido_id)
+        .first()
+    )
+    if pedido is None or not _puede_ver_comprobante(request, pedido):
+        return _redirigir_comprobante_denegado(request)
 
-    if not autorizada:
-        raise Http404
-
-    pedido = get_object_or_404(
-        Pedido.objects.prefetch_related('detalles__producto').select_related('pago'),
-        pk=pedido_id,
+    template_base = (
+        'core/base_cajero.html'
+        if (getattr(request.user, 'es_cajero', False) or getattr(request.user, 'es_administrador', False))
+        else 'core/base.html'
     )
 
-    # Si un Cajero o Administrador intenta ver un comprobante, usa el layout base_cajero
-    template_base = 'core/base_cajero.html' if (getattr(request.user, 'es_cajero', False) or getattr(request.user, 'es_administrador', False)) else 'core/base.html'
-
-    return render(request, 'core/boleta_simulada.html', {
+    return render(request, 'core/comprobante_pedido.html', {
         'pedido': pedido,
         'template_base': template_base,
     })
 
 
-# Alias para mantener compatibilidad histórica
-boleta_simulada = comprobante_pedido
-
-
 def descargar_comprobante_pdf(request, pedido_id):
     """
     Genera y permite descargar el comprobante en formato PDF para el pedido especificado.
-    Aplica las mismas políticas de acceso y autorización que la vista boleta_simulada.
     """
-    boletas = request.session.get('boletas_simuladas', [])
-    autorizada = isinstance(boletas, list) and pedido_id in boletas
-    if not autorizada and request.user.is_authenticated:
-        autorizada = Pedido.objects.filter(
-            pk=pedido_id,
-            cliente__user=request.user,
-        ).exists()
-    if not autorizada and (getattr(request.user, 'es_cajero', False) or getattr(request.user, 'es_administrador', False)):
-        autorizada = True
-
-    if not autorizada:
-        raise Http404
-
-    pedido = get_object_or_404(
-        Pedido.objects.prefetch_related('detalles__producto').select_related('pago', 'cliente__user'),
-        pk=pedido_id,
+    pedido = (
+        Pedido.objects.prefetch_related('detalles__producto')
+        .select_related('pago', 'cliente__user')
+        .filter(pk=pedido_id)
+        .first()
     )
+    if pedido is None or not _puede_ver_comprobante(request, pedido):
+        return _redirigir_comprobante_denegado(request)
 
     pdf_bytes = generar_comprobante_pdf(pedido, TIENDA)
 
     respuesta = HttpResponse(pdf_bytes, content_type='application/pdf')
-    # Permite forzar la descarga directa si se especifica ?descargar=1, o visualizarlo en el navegador
     disposicion = 'attachment' if request.GET.get('descargar') == '1' else 'inline'
     respuesta['Content-Disposition'] = f'{disposicion}; filename="comprobante_pedido_{pedido.pk}.pdf"'
     return respuesta
@@ -1235,12 +1327,47 @@ def inicio_admin(request):
     request.session.pop('admin_preview', None)
 
     productos_stock = Producto.objects.filter(activo=True).order_by('stock', 'nombre')
-    tarifas_proveedores = ProveedorInsumo.objects.filter(proveedor__activo=True).select_related('proveedor', 'insumo')
+    proveedores = list(Proveedor.objects.filter(activo=True).order_by('nombre_proveedor'))
+    insumos = list(Insumo.objects.all().order_by('nombre'))
+
+    # Consultar cotizaciones activas ordenadas de menor a mayor precio para detectar mejores ofertas
+    cotizaciones = (
+        ProveedorInsumo.objects
+        .filter(proveedor__activo=True)
+        .select_related('proveedor')
+        .order_by('insumo_id', 'precio_ofrecido')
+    )
+    mejor_cotizacion = {}
+    total_cotizaciones = {}
+    for cot in cotizaciones:
+        total_cotizaciones[cot.insumo_id] = total_cotizaciones.get(cot.insumo_id, 0) + 1
+        if cot.insumo_id not in mejor_cotizacion:
+            mejor_cotizacion[cot.insumo_id] = cot
+
+    insumos_por_proveedor = {}
+    for insumo in insumos:
+        oferta = mejor_cotizacion.get(insumo.pk)
+        insumo.mejor_oferta = (
+            oferta
+            if oferta and oferta.precio_ofrecido < insumo.precio_saco
+            else None
+        )
+        insumo.total_cotizaciones = total_cotizaciones.get(insumo.pk, 0)
+
+        clave_prov = (insumo.proveedor_nombre or '').strip().lower()
+        if clave_prov:
+            insumos_por_proveedor.setdefault(clave_prov, []).append(insumo)
+
+    for prov in proveedores:
+        prov.insumos_asociados = insumos_por_proveedor.get(
+            prov.nombre_proveedor.strip().lower(), []
+        )
+
     datos_graficos = metricas_kpi.obtener_graficos_inicio_admin()
 
     contexto = {
         'productos_stock': productos_stock,
-        'tarifas_proveedores': tarifas_proveedores,
+        'proveedores_insumos': proveedores,
         'datos_graficos_inicio': datos_graficos,
     }
     return render(request, 'core/inicio_admin.html', contexto)
@@ -1259,6 +1386,7 @@ def dashboard_kpis(request):
         'periodo_seleccionado': periodo,
         'desde_seleccionado': desde or '',
         'hasta_seleccionado': hasta or '',
+        'tienda': TIENDA,
     }
     return render(request, 'core/dashboard_kpis.html', contexto)
 
@@ -1287,14 +1415,25 @@ def exportar_kpis_excel(request):
     con estilos visuales de alta calidad, banner institucional de Panadería Los Tres SpA,
     múltiples hojas (Ventas, Detalle por Ítem y KPIs), formato cebra,
     bordes contables y fórmulas nativas de suma y cálculo en pesos chilenos ($ CLP).
+    Si el rango es inválido o no tiene transacciones, informa al administrador sin descargar archivo.
     """
     periodo = request.GET.get('periodo', 'todo')
     desde = request.GET.get('desde') or None
     hasta = request.GET.get('hasta') or None
 
-    from .reporte_excel import generar_libro_excel_kpis
-
-    bytes_excel = generar_libro_excel_kpis(periodo=periodo, desde=desde, hasta=hasta)
+    try:
+        bytes_excel = generar_libro_excel_kpis(periodo=periodo, desde=desde, hasta=hasta)
+    except RangoFechasInvalido as motivo:
+        messages.error(request, str(motivo))
+        return redirect('dashboard_kpis')
+    except SinDatosExportacion as motivo:
+        messages.warning(request, str(motivo))
+        parametros = {'periodo': periodo}
+        if desde:
+            parametros['desde'] = desde
+        if hasta:
+            parametros['hasta'] = hasta
+        return redirect(f"{reverse('dashboard_kpis')}?{urlencode(parametros)}")
 
     nombre_archivo = f"reporte_excel_panaderia_{periodo}_{timezone.now().strftime('%Y%m%d_%H%M%S')}.xlsx"
     response = HttpResponse(
@@ -1309,35 +1448,37 @@ def exportar_kpis_excel(request):
 @require_GET
 def exportar_kpis_csv(request):
     """
-    Exporta las ventas y transacciones a un archivo CSV perfectamente ordenado y formateado para Excel.
-    Compatible con Microsoft Excel en Windows mediante UTF-8 con BOM, directiva 'sep=;' y columnas legibles.
+    Exporta las ventas y transacciones a un archivo CSV ordenado y formateado para Excel.
+    Compatible con Microsoft Excel en Windows mediante UTF-8 con BOM, directiva 'sep=;' y columnas reales del modelo.
     """
-    from .reporte_excel import sanear_celda_exportacion
+
+    def _fmt_cantidad_csv(valor, unidad='unid'):
+        dec = Decimal(str(valor or 0)).normalize()
+        if unidad == 'kg' and dec != dec.to_integral_value():
+            return format(dec, 'f').replace('.', ',')
+        return str(int(dec))
 
     periodo = request.GET.get('periodo', 'todo')
     desde = request.GET.get('desde') or None
     hasta = request.GET.get('hasta') or None
     formato = request.GET.get('formato', 'transaccional')
 
-    # Filtrar según el período seleccionado
     rango = metricas_kpi._obtener_rango_fechas(periodo, desde, hasta)
     inicio = rango.get('inicio_actual')
     fin = rango.get('fin_actual')
 
-    pedidos_qs = Pedido.objects.all()
+    estados_validos = ['PAGADO', 'PREPARACION', 'LISTO', 'ENTREGADO']
+    pedidos_qs = Pedido.objects.filter(estado__in=estados_validos)
     if inicio and fin:
         pedidos_qs = pedidos_qs.filter(fecha__gte=inicio, fecha__lte=fin)
 
-    # Ordenar como en la base de datos (por clave primaria ID ascendente)
     pedidos_qs = pedidos_qs.order_by('id')
 
     nombre_archivo = f"reporte_ventas_{periodo}_{timezone.now().strftime('%Y%m%d_%H%M%S')}.csv"
     response = HttpResponse(content_type='text/csv; charset=utf-8')
     response['Content-Disposition'] = f'attachment; filename="{nombre_archivo}"'
 
-    # Escribir BOM de UTF-8 para garantizar apertura con tildes y caracteres en español en Excel
     response.write('\ufeff')
-    # Directiva para que Excel reconozca y separe automáticamente las columnas en celdas individuales
     response.write('sep=;\r\n')
 
     writer = csv.writer(response, delimiter=';', quoting=csv.QUOTE_MINIMAL)
@@ -1353,14 +1494,14 @@ def exportar_kpis_csv(request):
             'Código Producto',
             'Nombre del Producto',
             'Categoría',
-            'Cantidad Unidades',
+            'Unidad Medida',
+            'Cantidad',
             'Precio Unitario ($ CLP)',
             'Subtotal Ítem ($ CLP)',
             'Total del Pedido ($ CLP)',
             'Modalidad Entrega',
             'Tipo de Cliente',
             'Cliente',
-            'RUT Cliente',
             'Cajero Responsable',
             'Medio de Pago',
             'Código Comprobante',
@@ -1376,24 +1517,25 @@ def exportar_kpis_csv(request):
             .order_by('pedido__id', 'id')
         )
 
-        suma_unidades = 0
+        suma_unidades = Decimal('0')
         suma_subtotales = 0
 
         for d in detalles_qs:
             ped = d.pedido
             pago = getattr(ped, 'pago', None)
 
-            cliente_rut = 'Sin RUT'
             if ped.cliente and ped.cliente.user:
-                cliente_nombre = ped.cliente.user.get_full_name() or ped.cliente.user.username
-                cliente_rut = getattr(ped.cliente.user, 'rut', None) or getattr(ped.cliente, 'rut', 'Sin RUT')
+                cliente_nombre = ped.cliente.user.get_full_name().strip() or ped.cliente.user.username
+            elif ped.cliente_nombre_respaldo:
+                cliente_nombre = ped.cliente_nombre_respaldo
             else:
                 cliente_nombre = ped.nombre_cliente_display
 
             categoria_nombre = d.producto.categoria.nombre if d.producto.categoria else 'Sin Categoría'
+            unidad_txt = 'kg' if d.producto.unidad_medida == 'kg' else 'un.'
             fecha_str = ped.fecha.astimezone(timezone.get_current_timezone()).strftime('%Y-%m-%d %H:%M:%S')
 
-            suma_unidades += d.cantidad
+            suma_unidades += Decimal(str(d.cantidad or 0))
             suma_subtotales += int(d.subtotal)
 
             writer.writerow([sanear_celda_exportacion(col) for col in [
@@ -1405,44 +1547,32 @@ def exportar_kpis_csv(request):
                 d.producto.id,
                 d.producto.nombre,
                 categoria_nombre,
-                d.cantidad,
+                unidad_txt,
+                _fmt_cantidad_csv(d.cantidad, d.producto.unidad_medida),
                 int(d.precio_unitario),
                 int(d.subtotal),
                 int(ped.total),
                 ped.get_tipo_entrega_display(),
                 ped.tipo_cliente_display,
                 cliente_nombre,
-                cliente_rut,
                 ped.nombre_cajero_display,
                 pago.metodo if pago else 'Sin registro',
                 (pago.codigo_autorizacion if pago and pago.codigo_autorizacion else 'N/A'),
             ]])
 
-        # Fila final de totalización para Excel (19 columnas exactas)
         writer.writerow([
             'TOTALES',
             f'{detalles_qs.count()} registros',
-            '-',
-            '-',
-            '-',
-            '-',
-            '-',
-            '-',
-            suma_unidades,
+            '-', '-', '-', '-', '-', '-', '-',
+            _fmt_cantidad_csv(suma_unidades, 'kg'),
             '-',
             suma_subtotales,
             suma_subtotales,
-            '-',
-            '-',
-            '-',
-            '-',
-            '-',
-            '-',
-            '-',
+            '-', '-', '-', '-', '-', '-',
         ])
 
     else:
-        # Encabezados de tabla transaccional (18 columnas)
+        # Encabezados de tabla transaccional (21 columnas)
         writer.writerow([
             'N° Pedido',
             'Fecha y Hora',
@@ -1452,15 +1582,18 @@ def exportar_kpis_csv(request):
             'Dirección / Franja de Entrega',
             'Tipo de Cliente',
             'Cliente',
-            'RUT Cliente',
             'Correo Electrónico',
             'Teléfono Contacto',
             'Cajero Responsable',
             'Medio de Pago',
             'Estado del Pago',
             'Código Comprobante',
-            'Cantidad Total Unidades',
+            'Cantidad Total',
             'Detalle de Productos Comprados',
+            'Subtotal Bruto ($ CLP)',
+            'Descuento Puntos ($ CLP)',
+            'Puntos Canjeados',
+            'Puntos Ganados',
             'Monto Total Venta ($ CLP)',
         ])
 
@@ -1471,20 +1604,24 @@ def exportar_kpis_csv(request):
         )
 
         total_pedidos = 0
-        total_unidades_general = 0
+        total_unidades_general = Decimal('0')
+        total_bruto_general = 0
+        total_descuento_general = 0
+        total_pts_canjeados = 0
+        total_pts_ganados = 0
         total_monto_general = 0
 
         for p in pedidos_con_relaciones:
             pago = getattr(p, 'pago', None)
 
-            cliente_rut = 'Sin RUT'
             cliente_email = 'N/A'
             cliente_telefono = 'N/A'
             if p.cliente and p.cliente.user:
-                cliente_nombre = p.cliente.user.get_full_name() or p.cliente.user.username
+                cliente_nombre = p.cliente.user.get_full_name().strip() or p.cliente.user.username
                 cliente_email = p.cliente.user.email or 'N/A'
-                cliente_rut = getattr(p.cliente.user, 'rut', None) or getattr(p.cliente, 'rut', 'Sin RUT')
-                cliente_telefono = getattr(p.cliente, 'telefono', None) or 'N/A'
+                cliente_telefono = (p.cliente.telefono or '').strip() or 'N/A'
+            elif p.cliente_nombre_respaldo:
+                cliente_nombre = p.cliente_nombre_respaldo
             else:
                 cliente_nombre = p.nombre_cliente_display
 
@@ -1493,16 +1630,27 @@ def exportar_kpis_csv(request):
             codigo_auth = (pago.codigo_autorizacion if pago and pago.codigo_autorizacion else 'N/A')
 
             detalles_list = list(p.detalles.all())
-            unidades_pedido = sum(d.cantidad for d in detalles_list)
-            desglose_items = ' | '.join(
-                [f"{d.producto.nombre} ({d.cantidad} un. - ${int(d.subtotal):,} CLP)".replace(',', '.') for d in detalles_list]
-            ) if detalles_list else 'Sin ítems'
+            unidades_pedido = sum((Decimal(str(d.cantidad or 0)) for d in detalles_list), Decimal('0'))
+            desglose_items = ' | '.join([
+                f"{d.producto.nombre} ({_fmt_cantidad_csv(d.cantidad, d.producto.unidad_medida)} "
+                f"{'kg' if d.producto.unidad_medida == 'kg' else 'un.'} - ${int(d.subtotal):,} CLP)".replace(',', '.')
+                for d in detalles_list
+            ]) if detalles_list else 'Sin ítems'
 
             fecha_local = p.fecha.astimezone(timezone.get_current_timezone()).strftime('%Y-%m-%d %H:%M:%S')
 
+            bruto_int = int(p.subtotal_bruto) if p.subtotal_bruto else int(p.total)
+            desc_int = int(p.descuento_puntos or 0)
+            pts_canj = int(p.puntos_canjeados or 0)
+            pts_gan = int(p.puntos_ganados or 0)
             monto_int = int(p.total)
+
             total_pedidos += 1
             total_unidades_general += unidades_pedido
+            total_bruto_general += bruto_int
+            total_descuento_general += desc_int
+            total_pts_canjeados += pts_canj
+            total_pts_ganados += pts_gan
             total_monto_general += monto_int
 
             writer.writerow([sanear_celda_exportacion(col) for col in [
@@ -1514,37 +1662,31 @@ def exportar_kpis_csv(request):
                 p.direccion_entrega_display,
                 p.tipo_cliente_display,
                 cliente_nombre,
-                cliente_rut,
                 cliente_email,
                 cliente_telefono,
                 p.nombre_cajero_display,
                 metodo_pago,
                 estado_pago,
                 codigo_auth,
-                unidades_pedido,
+                _fmt_cantidad_csv(unidades_pedido, 'kg'),
                 desglose_items,
+                bruto_int,
+                desc_int,
+                pts_canj,
+                pts_gan,
                 monto_int,
             ]])
 
-        # Fila final de totalización para visualización y cuadratura rápida en Excel (18 columnas exactas)
         writer.writerow([
             'TOTALES',
             f'{total_pedidos} transacciones',
-            '-',
-            '-',
-            '-',
-            '-',
-            '-',
-            '-',
-            '-',
-            '-',
-            '-',
-            '-',
-            '-',
-            '-',
-            '-',
-            total_unidades_general,
+            '-', '-', '-', '-', '-', '-', '-', '-', '-', '-', '-', '-',
+            _fmt_cantidad_csv(total_unidades_general, 'kg'),
             f'{total_pedidos} pedidos analizados',
+            total_bruto_general,
+            total_descuento_general,
+            total_pts_canjeados,
+            total_pts_ganados,
             total_monto_general,
         ])
 
@@ -1760,11 +1902,15 @@ def gestion_inventario(request):
 
     siguiente_id = _siguiente_codigo_insumo()     # se muestra en "Agregar insumo"; se asigna al guardar
 
-    todos_los_productos = (
+    todos_los_productos = list(
         Producto.objects.select_related('categoria').prefetch_related('turnos')
         .annotate(ingredientes_receta=Count('receta__ingredientes'))    # 0: "Sin receta"
         .order_by('categoria__nombre', 'nombre')
     )
+    for prod in todos_los_productos:
+        cat_es_horno = prod.categoria.es_horno if prod.categoria else False
+        prod.es_horneado = cat_es_horno or (prod.ingredientes_receta > 0)
+
     categorias_productos = Categoria.objects.all().order_by('nombre')
 
     for nombre_base in TipoEnvase.TIPOS_BASE:
@@ -1953,6 +2099,17 @@ def crear_insumo(request):
             raise InsumoInvalido('Selecciona la unidad de medida: kg, L o un.')
         envase = _datos_envase(request.POST, unidad)
 
+        # 1. Validar cantidad inicial de envases/displays (por defecto 1 si no se envía)
+        raw_cant_envases = request.POST.get('cantidad_envases', '').strip()
+        if not raw_cant_envases:
+            cantidad_envases = 1
+        else:
+            cantidad_envases = _entero_o_none(raw_cant_envases)
+            if cantidad_envases is None or not (1 <= cantidad_envases <= MAXIMO_ENVASES_POR_INGRESO):
+                raise InsumoInvalido(
+                    f'La cantidad inicial de envases debe ser un número entero entre 1 y {MAXIMO_ENVASES_POR_INGRESO}.'
+                )
+
         stock_minimo = _decimal_o_none(request.POST.get('stock_minimo'))
         if stock_minimo is None:
             stock_minimo = Decimal('5.00')
@@ -1981,7 +2138,7 @@ def crear_insumo(request):
             f'Si llegaron más unidades, usa "+ Envase" en la tabla.'
         )
         return _redireccion_segura(request, '/panel-admin/inventario/?tab=insumos')
-    
+
     # El código lo asigna el sistema. Si otro administrador guardó un insumo en el mismo instante
     # y se llevó ese código (es único), se reintenta con el siguiente.
     insumo_nuevo = None
@@ -1998,11 +2155,18 @@ def crear_insumo(request):
                     precio_saco=envase['precio'],
                     proveedor_nombre=proveedor.nombre_proveedor if proveedor else '',
                 )
-                # El primer envase: el stock parte con lo que trae
-                insumo_nuevo.envases.create(
-                    tipo=envase['tipo'], contenido=envase['contenido'], restante=envase['contenido'],
-                    precio=envase['precio'], proveedor=proveedor,
-                )
+                # 2. Crear la cantidad inicial de envases indicada en el formulario
+                EnvaseInsumo.objects.bulk_create([
+                    EnvaseInsumo(
+                        insumo=insumo_nuevo,
+                        tipo=envase['tipo'],
+                        contenido=envase['contenido'],
+                        restante=envase['contenido'],
+                        precio=envase['precio'],
+                        proveedor=proveedor,
+                    )
+                    for _ in range(cantidad_envases)
+                ])
                 insumo_nuevo.actualizar_stock()
             break
         except IntegrityError:
@@ -2014,10 +2178,15 @@ def crear_insumo(request):
     if insumo_nuevo.precio_saco > 0:
         _registrar_precio(insumo_nuevo, proveedor, Decimal('0'), 'Precio Inicial de Creación')
 
+    # 3. Mensaje de confirmación adaptado según si fue 1 o varios envases
     contenido = _cantidad_con_unidad(envase['contenido'], insumo_nuevo.unidad)
+    if cantidad_envases == 1:
+        detalle_ingreso = f'su primer envase: {envase["tipo"]} de {contenido}'
+    else:
+        detalle_ingreso = f'{cantidad_envases} × {envase["tipo"]} de {contenido}'
+
     messages.success(request, _con_punto(
-        f'Insumo "{insumo_nuevo.nombre}" ({insumo_nuevo.codigo}) agregado con su primer envase: '
-        f'{envase["tipo"]} de {contenido}'
+        f'Insumo "{insumo_nuevo.nombre}" ({insumo_nuevo.codigo}) agregado con {detalle_ingreso}'
     ))
     return _redireccion_segura(request, '/panel-admin/inventario/?tab=insumos')
 
@@ -2038,7 +2207,7 @@ def agregar_envase(request, pk):
     with transaction.atomic():
         insumo = get_object_or_404(Insumo.objects.select_for_update(), pk=pk)
         ultimo = insumo.envases.order_by('-fecha_ingreso', '-pk').first()
-        tipo = ultimo.tipo if ultimo else 'envase'
+        tipo = ultimo.tipo if ultimo else (insumo.envase_referencia or 'envase')
         proveedor = Proveedor.objects.filter(nombre_proveedor=insumo.proveedor_nombre).first() if insumo.proveedor_nombre else None
         EnvaseInsumo.objects.bulk_create([
             EnvaseInsumo(
@@ -2411,11 +2580,25 @@ def crear_producto(request):
 
     try:
         disponibilidad = _disponibilidad_del_formulario(request)
+    except DisponibilidadInvalida as error:
+        messages.error(request, f'Disponibilidad: {error} No se creó el producto.')
+        return _redireccion_segura(request, '/panel-admin/inventario/?tab=productos')
+
+    nueva_imagen_subida = False
+    advertencia_imagen = None
+
+    try:
         if imagen_archivo:
             imagen_url = _guardar_imagen_producto(imagen_archivo)
+            nueva_imagen_subida = True
         else:
             imagen_url = _validar_imagen_url_producto(imagen_url)
+    except ImagenProductoInvalida as error:
+        # Se crea el producto sin imagen y se guarda el motivo para avisar al final
+        imagen_url = ''
+        advertencia_imagen = str(error)
 
+    try:
         with transaction.atomic():
             producto = Producto.objects.create(
                 nombre=nombre,
@@ -2429,15 +2612,39 @@ def crear_producto(request):
                 activo=True
             )
             _aplicar_disponibilidad(producto, disponibilidad)
-    except ImagenProductoInvalida as error:
-        messages.error(request, str(error))
-        return _redireccion_segura(request, '/panel-admin/inventario/?tab=productos')
     except DisponibilidadInvalida as error:
+        if nueva_imagen_subida:
+            _eliminar_archivo_imagen_producto(imagen_url)
         messages.error(request, f'Disponibilidad: {error} No se creó el producto.')
         return _redireccion_segura(request, '/panel-admin/inventario/?tab=productos')
 
-    messages.success(request, f'Producto "{nombre}" agregado exitosamente al catálogo.')
+    if advertencia_imagen:
+        messages.warning(
+            request,
+            f'Producto "{nombre}" creado con éxito, pero la imagen no se pudo subir: {advertencia_imagen}'
+        )
+    else:
+        messages.success(request, f'Producto "{nombre}" agregado exitosamente al catálogo.')
+
     return _redireccion_segura(request, '/panel-admin/inventario/?tab=productos')
+
+def _eliminar_archivo_imagen_producto(url):
+    """Elimina un archivo local en media/productos/ si ningún otro producto lo utiliza."""
+    prefijo = f"{settings.MEDIA_URL}productos/"
+    if not url or not url.startswith(prefijo):
+        return
+    if Producto.objects.filter(imagen_url=url).exists():
+        return
+    nombre_relativo = url[len(prefijo):]
+    ruta_productos = os.path.abspath(os.path.join(settings.MEDIA_ROOT, 'productos'))
+    ruta_archivo = os.path.abspath(os.path.join(ruta_productos, nombre_relativo))
+    if os.path.commonpath([ruta_productos, ruta_archivo]) != ruta_productos:
+        return
+    try:
+        if os.path.isfile(ruta_archivo):
+            os.remove(ruta_archivo)
+    except OSError:
+        pass
 
 
 @admin_required
@@ -2498,14 +2705,20 @@ def editar_producto(request, pk):
         messages.error(request, 'El stock crítico del producto debe estar entre 1 y 1.000.000.')
         return _redireccion_segura(request, '/panel-admin/inventario/?tab=productos')
 
+    imagen_anterior = producto.imagen_url or ''
+    nueva_imagen_subida = False
+    advertencia_imagen = None
+
     try:
         if imagen_archivo:
             imagen_url = _guardar_imagen_producto(imagen_archivo)
+            nueva_imagen_subida = True
         else:
             imagen_url = _validar_imagen_url_producto(imagen_url)
     except ImagenProductoInvalida as error:
-        messages.error(request, str(error))
-        return _redireccion_segura(request, '/panel-admin/inventario/?tab=productos')
+        # Se conserva la imagen que ya tenía el producto y se guarda el motivo para avisar al final
+        imagen_url = imagen_anterior
+        advertencia_imagen = str(error)
 
     producto.stock_critico = stock_critico_int
     producto.nombre = nombre
@@ -2519,10 +2732,22 @@ def editar_producto(request, pk):
             producto.save()
             _aplicar_disponibilidad(producto, disponibilidad)
     except DisponibilidadInvalida as error:
+        if nueva_imagen_subida:
+            _eliminar_archivo_imagen_producto(imagen_url)
         messages.error(request, f'Disponibilidad: {error} No se guardó ningún cambio.')
         return _redireccion_segura(request, '/panel-admin/inventario/?tab=productos')
 
-    messages.success(request, f'Producto "{producto.nombre}" actualizado correctamente.')
+    if imagen_anterior and imagen_anterior != producto.imagen_url:
+        _eliminar_archivo_imagen_producto(imagen_anterior)
+
+    if advertencia_imagen:
+        messages.warning(
+            request,
+            f'Producto "{producto.nombre}" actualizado correctamente, pero la imagen no se pudo subir: {advertencia_imagen}'
+        )
+    else:
+        messages.success(request, f'Producto "{producto.nombre}" actualizado correctamente.')
+
     verificar_y_generar_alertas_stock(request)
     return _redireccion_segura(request, '/panel-admin/inventario/?tab=productos')
 
@@ -2711,6 +2936,7 @@ def crear_categoria(request):
     es_ajax = request.headers.get('X-Requested-With') == 'XMLHttpRequest'
     nombre = request.POST.get('nombre', '').strip()
     descripcion = request.POST.get('descripcion', '').strip()
+    es_horno = request.POST.get('es_horno') == '1'
 
     if not nombre:
         if es_ajax:
@@ -2728,7 +2954,11 @@ def crear_categoria(request):
 
     categoria, creada = Categoria.objects.get_or_create(
         nombre__iexact=nombre,
-        defaults={'nombre': nombre, 'descripcion': descripcion}
+        defaults={
+            'nombre': nombre,
+            'descripcion': descripcion,
+            'es_horno': es_horno,
+        }
     )
 
     if es_ajax:
@@ -2736,11 +2966,13 @@ def crear_categoria(request):
             'ok': True,
             'id': categoria.pk,
             'nombre': categoria.nombre,
+            'es_horno': categoria.es_horno,
             'creada': creada,
         })
 
     if creada:
-        messages.success(request, f'Categoría "{categoria.nombre}" creada exitosamente.')
+        tipo_txt = ' (de horno / con receta)' if categoria.es_horno else ''
+        messages.success(request, f'Categoría "{categoria.nombre}"{tipo_txt} creada exitosamente.')
     else:
         messages.warning(request, f'La categoría "{nombre}" ya existía en el catálogo.')
 
@@ -2829,8 +3061,7 @@ def validar_datos_proveedor(rut, nombre, email, telefono, costo_flete, excluir_p
     if qs_proveedores.filter(email__iexact=email).exists():
         return f'El correo electrónico "{email}" ya está registrado en otro proveedor.'
 
-    digitos_tel = ''.join(c for c in telefono if c.isdigit())
-    if len(digitos_tel) != 11 or not digitos_tel.startswith('56'):
+    if not validar_telefono_chileno(telefono):
         return 'Ingresa un teléfono válido de 9 dígitos (ej: +56 9 1234 5678).'
 
     if qs_proveedores.filter(telefono=telefono).exists():
@@ -2840,6 +3071,11 @@ def validar_datos_proveedor(rut, nombre, email, telefono, costo_flete, excluir_p
         return 'El costo de flete no puede ser negativo.'
 
     return None
+
+def validar_telefono_chileno(telefono_normalizado):
+    """Verifica que el teléfono tenga código país 56 + 9 dígitos (ej: +56 9 1234 5678)."""
+    digitos = ''.join(c for c in str(telefono_normalizado or '') if c.isdigit())
+    return len(digitos) == 11 and digitos.startswith('56')
 
 def normalizar_telefono(telefono_raw):
     """
@@ -2946,7 +3182,8 @@ def crear_proveedor(request):
             'ok': True,
             'id': proveedor.pk,
             'nombre': proveedor.nombre_proveedor,
-            'tipo_proveedor': proveedor.get_tipo_proveedor_display(),
+            'tipo_proveedor': proveedor.tipo_proveedor,
+            'tipo_proveedor_display': proveedor.get_tipo_proveedor_display(),
             'rut': proveedor.rut,
             'email': proveedor.email or '—',
             'telefono': proveedor.telefono or '—',
@@ -3052,10 +3289,12 @@ def lista_notificaciones(request):
     """
     Vista principal del centro de notificaciones con filtros tipo Gmail y soporte de lectura.
     """
+    verificar_y_generar_alertas_stock()
+
     filtro_tipo = request.GET.get('tipo', 'TODOS')
     filtro_estado = request.GET.get('estado', 'TODOS')
 
-    notificaciones = Notificacion.objects.all()
+    notificaciones = Notificacion.objects.select_related('insumo', 'producto').all()
 
     if filtro_tipo != 'TODOS':
         notificaciones = notificaciones.filter(tipo=filtro_tipo)
@@ -3075,13 +3314,25 @@ def lista_notificaciones(request):
 @admin_required
 @require_POST
 def marcar_notificacion_leida(request, pk):
-    notificacion = get_object_or_404(Notificacion, pk=pk)
-    notificacion.leida = True
-    notificacion.save()
-    
-    if request.headers.get('X-Requested-With') == 'XMLHttpRequest':
-        return JsonResponse({'ok': True})
-        
+    es_ajax = request.headers.get('X-Requested-With') == 'XMLHttpRequest'
+    notificacion = Notificacion.objects.filter(pk=pk).first()
+
+    if notificacion is None:
+        if es_ajax:
+            return JsonResponse({'ok': False, 'error': 'La notificación solicitada no existe.'}, status=404)
+        messages.error(request, 'La notificación solicitada no existe.')
+        return redirect('lista_notificaciones')
+
+    if not notificacion.leida:
+        notificacion.leida = True
+        notificacion.save(update_fields=['leida'])
+
+    if es_ajax:
+        return JsonResponse({
+            'ok': True,
+            'no_leidas': Notificacion.objects.filter(leida=False).count(),
+        })
+
     return redirect('lista_notificaciones')
 
 
@@ -3466,16 +3717,13 @@ def finalizar_venta_pos(request):
     if not carrito_items:
         return JsonResponse({'ok': False, 'error': 'El ticket de venta está vacío.'}, status=400)
 
-    # Validar cantidades
+    # Validar cantidades (enteras para unidades, hasta 3 decimales para productos por kg)
     cantidades = {}
     for item in carrito_items:
-        try:
-            p_id = int(item.get('id'))
-            cant = int(item.get('cantidad'))
-            if p_id > 0 and cant > 0:
-                cantidades[p_id] = cant
-        except (TypeError, ValueError):
-            continue
+        p_id = _entero_o_none(item.get('id'))
+        cant = _decimal_o_none(item.get('cantidad'))
+        if p_id is not None and p_id > 0 and cant is not None and cant > 0:
+            cantidades[p_id] = cant.quantize(Decimal('0.001'), rounding=ROUND_HALF_UP)
 
     if not cantidades:
         return JsonResponse({'ok': False, 'error': 'No hay productos válidos en la venta.'}, status=400)
@@ -3490,11 +3738,19 @@ def finalizar_venta_pos(request):
             if len(productos) != len(cantidades):
                 raise ValueError('Uno o más productos seleccionados ya no están disponibles.')
 
+            for p in productos:
+                if p.unidad_medida != 'kg' and cantidades[p.pk] != cantidades[p.pk].to_integral_value():
+                    raise ValueError(f'El producto "{p.nombre}" se vende por unidad entera.')
+
             faltantes = [p.nombre for p in productos if p.stock < cantidades[p.pk]]
             if faltantes:
                 raise ValueError(f'Stock insuficiente para: {", ".join(faltantes)}.')
 
-            total = sum(p.precio * cantidades[p.pk] for p in productos)
+            subtotales = {
+                p.pk: (p.precio * cantidades[p.pk]).quantize(Decimal('1'), rounding=ROUND_HALF_UP)
+                for p in productos
+            }
+            total = sum(subtotales.values(), Decimal('0'))
             es_tarjeta = (metodo_pago in ['TARJETA', 'WEBPAY', 'DEBITO', 'CREDITO'])
 
             pedido = Pedido.objects.create(
@@ -3510,7 +3766,7 @@ def finalizar_venta_pos(request):
 
             for producto in productos:
                 cant = cantidades[producto.pk]
-                subtotal = producto.precio * cant
+                subtotal = subtotales[producto.pk]
                 DetallePedido.objects.create(
                     pedido=pedido,
                     producto=producto,
@@ -3518,7 +3774,7 @@ def finalizar_venta_pos(request):
                     precio_unitario=producto.precio,
                     subtotal=subtotal,
                 )
-                producto.stock -= cant
+                producto.stock = (producto.stock - cant).quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)
                 producto.save(update_fields=['stock'])
 
             if puntos_a_canjear > 0:
@@ -3561,6 +3817,8 @@ def finalizar_venta_pos(request):
         'ok': True,
         'metodo': 'tarjeta' if es_tarjeta else 'efectivo',
         'pedido_id': pedido.pk,
+        'url_comprobante': reverse('comprobante_pedido', args=[pedido.pk]),
+        'url_pdf': reverse('descargar_comprobante_pdf', args=[pedido.pk]),
         'total': int(pedido.total),
         'subtotal_bruto': int(pedido.subtotal_bruto),
         'total_clp': clp(pedido.total),
@@ -3617,7 +3875,7 @@ ESTADOS_VENTA_POS = ['PAGADO', 'PREPARACION', 'LISTO', 'ENTREGADO']
 ESTADOS_PAGO_POS = ['PAGADO', 'APROBADO']
 
 
-def _ventas_pos_de_hoy(request):
+def _ventas_pos_de_hoy(request, incluir_anuladas=False):
     """Ventas presenciales cobradas que registró hoy (hora de Chile) el cajero conectado.
 
     Devuelve (fecha de hoy, queryset). Un administrador sin perfil de cajero no tiene ventas propias.
@@ -3627,11 +3885,14 @@ def _ventas_pos_de_hoy(request):
     # servidor no tiene cargadas las tablas de zonas horarias. (datetime.min.time() es las 00:00: aquí
     # `time` es el módulo que usa time.sleep.)
     inicio = timezone.make_aware(datetime.combine(hoy, datetime.min.time()))
+    estados_pedido = ESTADOS_VENTA_POS + (['CANCELADO'] if incluir_anuladas else [])
+    estados_pago = ESTADOS_PAGO_POS + (['CANCELADO'] if incluir_anuladas else [])
+
     ventas = Pedido.objects.filter(
         cajero__user=request.user,
-        canal='PRESENCIAL',
-        estado__in=ESTADOS_VENTA_POS,
-        pago__estado__in=ESTADOS_PAGO_POS,
+        canal__in=['POS', 'PRESENCIAL'],
+        estado__in=estados_pedido,
+        pago__estado__in=estados_pago,
         fecha__gte=inicio,
         fecha__lt=inicio + timedelta(days=1),
     )
@@ -3649,6 +3910,13 @@ def _unidad_venta_pos(producto):
     return 'kg' if producto.unidad_medida == 'kg' else 'un'
 
 
+def _formatear_cantidad_venta(detalle):
+    cant = Decimal(str(detalle.cantidad))
+    if detalle.producto.unidad_medida == 'kg':
+        return format(cant.normalize(), 'f').replace('.', ',')
+    return str(int(cant))
+
+
 def _medio_de_pago_pos(pago):
     """'Efectivo' o 'Tarjeta' (Webpay Plus, débito, crédito...)."""
     return 'Efectivo' if (pago.metodo or '').strip().lower() == 'efectivo' else 'Tarjeta'
@@ -3661,19 +3929,21 @@ def historial_ventas_pos(request):
     Historial de ventas del cajero: solo las ventas presenciales que él registró hoy.
     El resumen (cantidad y total) es del día completo; la lista va paginada.
     """
-    hoy, ventas = _ventas_pos_de_hoy(request)
-    resumen = ventas.aggregate(cantidad=Count('pk'), total=Sum('total'))
+    hoy, ventas_validas = _ventas_pos_de_hoy(request, incluir_anuladas=False)
+    resumen = ventas_validas.aggregate(cantidad=Count('pk'), total=Sum('total'))
 
-    paginador = Paginator(_con_detalles(ventas).order_by('-fecha', '-pk'), VENTAS_POR_PAGINA_POS)
+    _, ventas_listado = _ventas_pos_de_hoy(request, incluir_anuladas=True)
+    paginador = Paginator(_con_detalles(ventas_listado).order_by('-fecha', '-pk'), VENTAS_POR_PAGINA_POS)
     page_obj = paginador.get_page(request.GET.get('page'))
     page_obj.object_list = list(page_obj.object_list)
     for venta in page_obj.object_list:
         venta.numero = f'#{venta.pk:06d}'
         venta.productos_resumen = ', '.join(
-            f'{detalle.producto.nombre} ({detalle.cantidad} {_unidad_venta_pos(detalle.producto)})'
+            f'{detalle.producto.nombre} ({_formatear_cantidad_venta(detalle)} {_unidad_venta_pos(detalle.producto)})'
             for detalle in venta.detalles.all()
         )
         venta.medio_pago = _medio_de_pago_pos(venta.pago)
+        venta.esta_anulada = (venta.estado == 'CANCELADO')
 
     contexto = {
         'fecha': hoy,
@@ -3691,7 +3961,7 @@ def detalle_venta_pos(request, pedido_id):
     Detalle de una venta del historial, en JSON, para el modal "Ver detalle".
     Solo responde por ventas del cajero conectado y de hoy: cualquier otra da 404.
     """
-    _, ventas = _ventas_pos_de_hoy(request)
+    _, ventas = _ventas_pos_de_hoy(request, incluir_anuladas=True)
     venta = _con_detalles(ventas).filter(pk=pedido_id).first()
     if venta is None:
         return JsonResponse({'ok': False, 'error': 'Venta no encontrada.'}, status=404)
@@ -3700,13 +3970,14 @@ def detalle_venta_pos(request, pedido_id):
     items = [
         {
             'producto': detalle.producto.nombre,
-            'cantidad': detalle.cantidad,
+            'cantidad': _formatear_cantidad_venta(detalle),
             'unidad': _unidad_venta_pos(detalle.producto),
             'precio_unitario_clp': clp(detalle.precio_unitario),
             'subtotal_clp': clp(detalle.subtotal),
         }
         for detalle in venta.detalles.all()
     ]
+    es_anulada = (venta.estado == 'CANCELADO')
     return JsonResponse({
         'ok': True,
         'venta': {
@@ -3715,12 +3986,264 @@ def detalle_venta_pos(request, pedido_id):
             'fecha': momento.strftime('%d/%m/%Y'),
             'hora': momento.strftime('%H:%M'),
             'medio_pago': _medio_de_pago_pos(venta.pago),
-            'estado': venta.get_estado_display(),
+            'estado': 'Cancelado (Anulado)' if es_anulada else venta.get_estado_display(),
+            'es_anulada': es_anulada,
             'total': int(round(venta.total)),
             'total_clp': clp(venta.total),
+            'url_pdf': reverse('descargar_comprobante_pdf', args=[venta.pk]),
+            'url_anular': '' if es_anulada else reverse('anular_venta_pos', args=[venta.pk]),
             'items': items,
         },
     })
+
+@cajero_required
+@require_POST
+def anular_venta_pos(request, pedido_id):
+    """
+    Anula una venta presencial cobrada del turno abierto del cajero:
+    cambia Pedido y Pago a CANCELADO, restituye el stock y ajusta puntos de fidelización.
+    """
+    cajero = getattr(request.user, 'perfil_cajero', None)
+    if cajero is None:
+        return JsonResponse({'ok': False, 'error': 'Solo un cajero con caja asignada puede anular ventas.'}, status=403)
+
+    caja_abierta = caja_pos.caja_del_cajero(cajero)
+    if caja_abierta is None:
+        return JsonResponse({'ok': False, 'error': 'Debes tener tu caja abierta para anular una venta del turno.'}, status=409)
+
+    with transaction.atomic():
+        venta = (
+            Pedido.objects.select_for_update()
+            .select_related('pago', 'cliente')
+            .filter(
+                pk=pedido_id,
+                cajero=cajero,
+                canal__in=['POS', 'PRESENCIAL'],
+            )
+            .first()
+        )
+        if venta is None:
+            return JsonResponse({'ok': False, 'error': 'Venta no encontrada.'}, status=404)
+
+        if venta.estado == 'CANCELADO':
+            return JsonResponse({'ok': False, 'error': 'Esta venta ya se encuentra anulada.'}, status=400)
+
+        if venta.estado not in ESTADOS_VENTA_POS:
+            return JsonResponse({'ok': False, 'error': 'Solo se pueden anular ventas ya cobradas.'}, status=400)
+
+        if venta.fecha < caja_abierta.fecha_apertura:
+            return JsonResponse(
+                {'ok': False, 'error': 'No puedes anular una venta perteneciente a un turno de caja ya cerrado.'},
+                status=409,
+            )
+
+        detalles = list(venta.detalles.select_related('producto').all())
+        productos_ids = [d.producto_id for d in detalles if d.producto_id]
+        productos_map = {
+            p.pk: p
+            for p in Producto.objects.select_for_update().filter(pk__in=productos_ids).order_by('pk')
+        }
+
+        for detalle in detalles:
+            prod = productos_map.get(detalle.producto_id)
+            if prod is not None:
+                prod.stock = (prod.stock + detalle.cantidad).quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)
+                prod.save(update_fields=['stock'])
+
+        res_puntos = {'devueltos': 0, 'deducidos': 0}
+        if venta.cliente:
+            res_puntos = revertir_puntos_venta_anulada(venta)
+
+        venta.estado = 'CANCELADO'
+        venta.save(update_fields=['estado'])
+
+        if hasattr(venta, 'pago') and venta.pago:
+            venta.pago.estado = 'CANCELADO'
+            venta.pago.save(update_fields=['estado'])
+
+    detalles_puntos = []
+    if res_puntos['devueltos'] > 0:
+        detalles_puntos.append(f"+{res_puntos['devueltos']} pts canjeados reintegrados")
+    if res_puntos['deducidos'] > 0:
+        detalles_puntos.append(f"-{res_puntos['deducidos']} pts ganados revertidos")
+
+    texto_puntos = f" Puntos: {', '.join(detalles_puntos)}." if detalles_puntos else ""
+
+    return JsonResponse({
+        'ok': True,
+        'mensaje': f'Venta #{venta.pk:06d} anulada correctamente. Stock restituido y excluida de los totales.{texto_puntos}',
+        'puntos': res_puntos,
+    })
+
+# --- BANDEJA OPERATIVA DE PEDIDOS WEB (PANEL DEL CAJERO) ---
+
+ESTADOS_OPERATIVOS_WEB = ['PAGADO', 'PREPARACION', 'LISTO', 'ENTREGADO']
+
+TRANSICIONES_PEDIDO_WEB = {
+    'PAGADO': ('PREPARACION', 'Iniciar preparación'),
+    'PREPARACION': ('LISTO', 'Marcar como listo'),
+    'LISTO': ('ENTREGADO', 'Confirmar entrega'),
+}
+
+
+def _es_vista_previa_cajero(request):
+    es_admin = getattr(request.user, 'es_administrador', False)
+    return es_admin and (
+        _activar_o_leer_vista_previa(request)
+        or getattr(request.user, 'perfil_cajero', None) is None
+    )
+
+
+def _extraer_entrega_y_franja(pedido):
+    """Separa dirección física y franja horaria agendada desde direccion_despacho."""
+    raw = (pedido.direccion_despacho or '').strip()
+    if pedido.tipo_entrega == 'DESPACHO':
+        if ' · ' in raw:
+            direccion, franja = raw.split(' · ', 1)
+            return direccion.strip(), franja.strip()
+        return (raw or 'Dirección no especificada'), 'Entrega según disponibilidad'
+    return (
+        'Retiro en tienda',
+        raw if raw else 'Retiro inmediato en local',
+    )
+
+
+@cajero_required
+@require_GET
+def pedidos_web_pos(request):
+    """
+    Bandeja operativa para pedidos canal='WEB' con filtro por estado,
+    contador de pendientes, distinción Retiro vs Despacho y acceso a comprobante.
+    """
+    _expirar_pedidos_webpay_vencidos()
+
+    estado_filtro = (request.GET.get('estado') or 'PAGADO').strip().upper()
+    if estado_filtro not in {'PAGADO', 'PREPARACION', 'LISTO', 'ENTREGADO', 'TODOS'}:
+        estado_filtro = 'PAGADO'
+
+    base_qs = Pedido.objects.filter(canal='WEB', estado__in=ESTADOS_OPERATIVOS_WEB)
+
+    conteos = base_qs.aggregate(
+        pagados=Count('pk', filter=Q(estado='PAGADO')),
+        preparacion=Count('pk', filter=Q(estado='PREPARACION')),
+        listos=Count('pk', filter=Q(estado='LISTO')),
+        entregados=Count('pk', filter=Q(estado='ENTREGADO')),
+        todos=Count('pk'),
+    )
+    total_pendientes = (conteos['pagados'] or 0) + (conteos['preparacion'] or 0) + (conteos['listos'] or 0)
+
+    pedidos_qs = (
+        base_qs.select_related('cliente', 'cliente__user', 'pago')
+        .prefetch_related(
+            Prefetch('detalles', queryset=DetallePedido.objects.select_related('producto').order_by('pk'))
+        )
+    )
+
+    if estado_filtro == 'TODOS':
+        pedidos_qs = pedidos_qs.order_by('-fecha', '-pk')
+    else:
+        pedidos_qs = pedidos_qs.filter(estado=estado_filtro)
+        pedidos_qs = pedidos_qs.order_by('-fecha', '-pk') if estado_filtro == 'ENTREGADO' else pedidos_qs.order_by('fecha', 'pk')
+
+    pedidos_lista = list(pedidos_qs)
+    for ped in pedidos_lista:
+        ped.numero = f'#{ped.pk:06d}'
+        ped.es_despacho = (ped.tipo_entrega == 'DESPACHO')
+        ped.direccion_limpia, ped.franja_agendada = _extraer_entrega_y_franja(ped)
+        ped.telefono_contacto = (
+            ped.cliente.telefono
+            if (ped.cliente and getattr(ped.cliente, 'telefono', '').strip())
+            else ''
+        )
+
+        siguiente = TRANSICIONES_PEDIDO_WEB.get(ped.estado)
+        ped.siguiente_estado = siguiente[0] if siguiente else ''
+        ped.texto_accion = siguiente[1] if siguiente else ''
+
+        items_detalle = []
+        for det in ped.detalles.all():
+            items_detalle.append({
+                'nombre': det.producto.nombre,
+                'cantidad': _formatear_cantidad_venta(det),
+                'unidad': _unidad_venta_pos(det.producto),
+                'subtotal': det.subtotal,
+            })
+        ped.items_operativos = items_detalle
+
+    contexto = {
+        'pedidos': pedidos_lista,
+        'estado_filtro': estado_filtro,
+        'conteos': conteos,
+        'total_pendientes': total_pendientes,
+        'es_vista_previa': _es_vista_previa_cajero(request),
+    }
+    return render(request, 'core/pedidos_web_pos.html', contexto)
+
+
+@cajero_required
+@require_POST
+def avanzar_estado_pedido_web(request, pedido_id):
+    """
+    Avanza atómicamente el estado de un pedido WEB:
+    PAGADO -> PREPARACION -> LISTO -> ENTREGADO.
+    """
+    es_ajax = request.headers.get('X-Requested-With') == 'XMLHttpRequest'
+    filtro_retorno = (request.POST.get('estado_filtro') or 'PAGADO').strip().upper()
+    url_retorno = f"{reverse('pedidos_web_pos')}?estado={filtro_retorno}"
+
+    if _es_vista_previa_cajero(request):
+        msg = 'Modo Vista Previa: el cambio de estado de pedidos está deshabilitado en modo consulta.'
+        if es_ajax:
+            return JsonResponse({'ok': False, 'error': msg}, status=403)
+        messages.warning(request, msg)
+        return redirect(url_retorno)
+
+    estado_esperado = (request.POST.get('estado_actual') or '').strip().upper()
+
+    with transaction.atomic():
+        pedido = (
+            Pedido.objects.select_for_update()
+            .filter(pk=pedido_id, canal='WEB')
+            .first()
+        )
+        if pedido is None:
+            msg = 'El pedido web solicitado no existe.'
+            if es_ajax:
+                return JsonResponse({'ok': False, 'error': msg}, status=404)
+            messages.error(request, msg)
+            return redirect(url_retorno)
+
+        if estado_esperado and pedido.estado != estado_esperado:
+            msg = f'El pedido #{pedido.pk:06d} ya cambió de estado a "{pedido.get_estado_display()}".'
+            if es_ajax:
+                return JsonResponse({'ok': False, 'error': msg}, status=409)
+            messages.info(request, msg)
+            return redirect(url_retorno)
+
+        transicion = TRANSICIONES_PEDIDO_WEB.get(pedido.estado)
+        if not transicion:
+            msg = f'El pedido #{pedido.pk:06d} en estado "{pedido.get_estado_display()}" no admite más avances.'
+            if es_ajax:
+                return JsonResponse({'ok': False, 'error': msg}, status=400)
+            messages.warning(request, msg)
+            return redirect(url_retorno)
+
+        nuevo_estado, _ = transicion
+        pedido.estado = nuevo_estado
+        pedido.save(update_fields=['estado'])
+
+    mensaje = f'Pedido Web #{pedido.pk:06d} actualizado a "{pedido.get_estado_display()}".'
+    if es_ajax:
+        return JsonResponse({
+            'ok': True,
+            'pedido_id': pedido.pk,
+            'nuevo_estado': pedido.estado,
+            'nuevo_estado_display': pedido.get_estado_display(),
+            'mensaje': mensaje,
+        })
+
+    messages.success(request, mensaje)
+    return redirect(url_retorno)
 
 # ==========================================
 # FUNCIONES DE CAJERO: TERMINAL POS, APERTURA Y CIERRE DE CAJA, VENTAS
@@ -3776,6 +4299,7 @@ def login_view(request):
 
             cache.delete(clave_intentos)
             login(request, user)
+            request.session.pop('boletas_simuladas', None)
 
             if next_url and url_has_allowed_host_and_scheme(
                 next_url,
@@ -3835,6 +4359,9 @@ def registro_view(request):
                 validate_email(email)
             except ValidationError:
                 errores.append('Ingresa un correo electrónico válido.')
+
+        if not validar_telefono_chileno(telefono):
+            errores.append('Ingresa un teléfono válido de 9 dígitos (ej: +56 9 1234 5678).')
         
         if password != password_confirm:
             errores.append('Las contraseñas no coinciden.')
@@ -4010,122 +4537,248 @@ def detalle_adquisicion(request):
         return JsonResponse({'error': 'Elemento no válido.'}, status=400)
     return JsonResponse(datos)
 
+def _tarifas_proveedores_json():
+    """Serializa las tarifas vigentes por proveedor e insumo para autocompletar en JS."""
+    tarifas = ProveedorInsumo.objects.filter(proveedor__activo=True).select_related('proveedor', 'insumo')
+    tarifas_dict = {f"{t.proveedor_id}_{t.insumo_id}": float(t.precio_ofrecido) for t in tarifas}
+    return json.dumps(tarifas_dict)
+
+
+def _leer_y_validar_formulario_orden(request):
+    """
+    Valida los campos comunes de creación y edición de una Orden de Compra.
+    Retorna (datos_dict, None) si es válido o (None, mensaje_error) si falla.
+    """
+    proveedor_id = request.POST.get('proveedor')
+    if not proveedor_id:
+        return None, 'Debe seleccionar un proveedor o molinera destinatario.'
+
+    proveedor = Proveedor.objects.filter(pk=_entero_o_none(proveedor_id), activo=True).first()
+    if not proveedor:
+        return None, 'El proveedor seleccionado no existe o está inactivo.'
+
+    contacto_nombre = request.POST.get('contacto_nombre', '').strip()
+    contacto_email = request.POST.get('contacto_email', '').strip().lower()
+    contacto_telefono = request.POST.get('contacto_telefono', '').strip()
+    condiciones_pago = request.POST.get('condiciones_pago', '').strip()
+    observaciones = request.POST.get('observaciones', '').strip()
+
+    if contacto_email:
+        try:
+            validate_email(contacto_email)
+        except ValidationError:
+            return None, 'Ingresa un correo electrónico de contacto válido (ej: ventas@molinera.cl).'
+
+    costo_flete = normalizar_precio(request.POST.get('costo_flete', '0'), valor_defecto='0')
+    if costo_flete < 0:
+        return None, 'El costo de flete no puede ser negativo.'
+
+    fecha_entrega_raw = request.POST.get('fecha_entrega_esperada', '').strip()
+    fecha_entrega = None
+    if fecha_entrega_raw:
+        fecha_entrega = parse_date(fecha_entrega_raw)
+        if fecha_entrega is None:
+            return None, 'La fecha de entrega esperada no tiene un formato válido (AAAA-MM-DD).'
+
+    insumos_ids = request.POST.getlist('insumo_id[]')
+    cantidades_sacos = request.POST.getlist('cantidad_sacos[]')
+    precios_unitarios = request.POST.getlist('precio_unitario[]')
+    kilos_saco = request.POST.getlist('kilos_por_saco[]')
+
+    filas_validas = []
+    for i in range(len(insumos_ids)):
+        ins_raw = str(insumos_ids[i]).strip()
+        if not ins_raw:
+            continue
+
+        insumo = Insumo.objects.filter(pk=_entero_o_none(ins_raw)).first()
+        if not insumo:
+            return None, 'Una de las materias primas seleccionadas no es válida.'
+
+        cant_raw = cantidades_sacos[i] if i < len(cantidades_sacos) else ''
+        cant = _entero_o_none(cant_raw)
+        if cant is None or cant < 1:
+            return None, f'La cantidad de envases para "{insumo.nombre}" debe ser mayor o igual a 1.'
+
+        kilos_raw = kilos_saco[i] if i < len(kilos_saco) else ''
+        k_saco = _decimal_o_none(kilos_raw)
+        if k_saco is None or k_saco <= 0:
+            return None, f'El contenido por envase de "{insumo.nombre}" no puede quedar vacío ni ser 0.'
+        if insumo.unidad_medida == 'un.' and k_saco != k_saco.to_integral_value():
+            return None, f'El contenido por envase de "{insumo.nombre}" (en unidades) debe ser un entero mayor o igual a 1.'
+
+        precio_raw = precios_unitarios[i] if i < len(precios_unitarios) else ''
+        if str(precio_raw).strip() == '':
+            return None, f'Debes indicar el precio por envase para "{insumo.nombre}".'
+        precio = normalizar_precio(precio_raw, valor_defecto='-1')
+        if precio < 0:
+            return None, f'El precio por envase de "{insumo.nombre}" no puede ser negativo.'
+
+        filas_validas.append((insumo, cant, precio, k_saco.quantize(Decimal('0.01'))))
+
+    if not filas_validas:
+        return None, 'Debe incluir al menos una materia prima o insumo en la orden.'
+
+    return {
+        'proveedor': proveedor,
+        'contacto_nombre': contacto_nombre or proveedor.nombre_proveedor,
+        'contacto_email': contacto_email or (proveedor.email or '').strip().lower(),
+        'contacto_telefono': contacto_telefono or proveedor.telefono,
+        'condiciones_pago': condiciones_pago or 'Transferencia contra entrega',
+        'observaciones': observaciones,
+        'costo_flete': costo_flete,
+        'fecha_entrega_esperada': fecha_entrega,
+        'filas_validas': filas_validas,
+    }, None
+
+
+def _guardar_detalles_orden(orden, filas_validas):
+    """Crea las líneas de detalle de la orden y recalcula subtotal y total."""
+    for insumo, cant, precio, k_saco in filas_validas:
+        DetalleOrdenCompra.objects.create(
+            orden=orden,
+            insumo=insumo,
+            cantidad_sacos=cant,
+            kilos_por_saco=k_saco,
+            precio_unitario=precio,
+        )
+
+    orden.calcular_totales()
 
 @admin_required
 def crear_orden_compra(request):
     """
     Formulario interactivo para emitir una nueva orden de compra a una molinera (RQF9).
-    Permite seleccionar el proveedor, agregar insumos con su cotización y registrar condiciones.
     """
     if request.method == 'POST':
-        proveedor_id = request.POST.get('proveedor')
-        contacto_nombre = request.POST.get('contacto_nombre', '').strip()
-        contacto_email = request.POST.get('contacto_email', '').strip()
-        contacto_telefono = request.POST.get('contacto_telefono', '').strip()
-        condiciones_pago = request.POST.get('condiciones_pago', '').strip()
-        observaciones = request.POST.get('observaciones', '').strip()
-
-        # <-- CAMBIO 1: usar normalizar_precio (limpia '$', espacios y puntos de miles)
-        costo_flete = normalizar_precio(request.POST.get('costo_flete', '0'), valor_defecto='0')
-        if costo_flete < 0:
-            messages.error(request, 'El costo de flete no puede ser negativo.')
+        datos, error = _leer_y_validar_formulario_orden(request)
+        if error:
+            messages.error(request, error)
             return redirect('crear_orden_compra')
 
-        fecha_entrega_raw = request.POST.get('fecha_entrega_esperada', '').strip()
-        fecha_entrega = None
-        if fecha_entrega_raw:
-            fecha_entrega = parse_date(fecha_entrega_raw)
-            if fecha_entrega is None:
-                messages.error(request, 'La fecha de entrega esperada no tiene un formato válido (AAAA-MM-DD).')
-                return redirect('crear_orden_compra')
-
-        if not proveedor_id:
-            messages.error(request, 'Debe seleccionar un proveedor o molinera destinatario.')
-            return redirect('crear_orden_compra')
-
-        proveedor = get_object_or_404(Proveedor, pk=proveedor_id, activo=True)
-
-        insumos_ids = request.POST.getlist('insumo_id[]')
-        cantidades_sacos = request.POST.getlist('cantidad_sacos[]')
-        precios_unitarios = request.POST.getlist('precio_unitario[]')
-        kilos_saco = request.POST.getlist('kilos_por_saco[]')
-
-        # <-- CAMBIO 2: filtrar filas con insumo seleccionado antes de crear la OrdenCompra
-        filas_validas = [
-            (
-                insumos_ids[i],
-                cantidades_sacos[i] if i < len(cantidades_sacos) else '1',
-                precios_unitarios[i] if i < len(precios_unitarios) else '',
-                kilos_saco[i] if i < len(kilos_saco) else '',
-            )
-            for i in range(len(insumos_ids))
-            if str(insumos_ids[i]).strip()
-        ]
-
-        if not filas_validas:
-            messages.error(request, 'Debe incluir al menos una materia prima o insumo en la orden.')
-            return redirect('crear_orden_compra')
-
+        proveedor = datos['proveedor']
         with transaction.atomic():
             codigo = _generar_codigo_orden_compra()
             orden = OrdenCompra.objects.create(
                 codigo=codigo,
                 proveedor=proveedor,
                 administrador=request.user,
-                fecha_entrega_esperada=fecha_entrega,
-                contacto_nombre=contacto_nombre or proveedor.nombre_proveedor,
-                contacto_email=contacto_email or proveedor.email,
-                contacto_telefono=contacto_telefono or proveedor.telefono,
-                costo_flete=costo_flete,
-                condiciones_pago=condiciones_pago or 'Transferencia contra entrega',
-                observaciones=observaciones,
-                estado='EMITIDA'
+                fecha_entrega_esperada=datos['fecha_entrega_esperada'],
+                contacto_nombre=datos['contacto_nombre'],
+                contacto_email=datos['contacto_email'],
+                contacto_telefono=datos['contacto_telefono'],
+                costo_flete=datos['costo_flete'],
+                condiciones_pago=datos['condiciones_pago'],
+                observaciones=datos['observaciones'],
+                estado='EMITIDA',
             )
+            _guardar_detalles_orden(orden, datos['filas_validas'])
 
-            for ins_id, cant_raw, precio_raw, kilos_raw in filas_validas:
-                insumo = get_object_or_404(Insumo, pk=ins_id)
-                try:
-                    cant = max(1, int(cant_raw)) if cant_raw else 1
-                except (ValueError, TypeError):
-                    cant = 1
+            # Si el proveedor no tenía correo registrado y se ingresó uno válido al emitir, se completa su ficha
+            if not proveedor.email and datos['contacto_email']:
+                if not Proveedor.objects.filter(email__iexact=datos['contacto_email']).exclude(pk=proveedor.pk).exists():
+                    proveedor.email = datos['contacto_email']
+                    proveedor.save(update_fields=['email'])
 
-                precio = normalizar_precio(precio_raw, valor_defecto=insumo.precio_saco or '0')
-                k_saco = _decimal_o_none(kilos_raw) or insumo.kilos_por_saco or Decimal('25.0')
-
-                DetalleOrdenCompra.objects.create(
-                    orden=orden,
-                    insumo=insumo,
-                    cantidad_sacos=cant,
-                    kilos_por_saco=k_saco,
-                    precio_unitario=precio,
-                )
-
-            orden.calcular_totales()
-
-        messages.success(request, f'Orden de Compra {orden.codigo} generada con éxito por un total de ${orden.total:,.0f} CLP.')
+        messages.success(
+            request,
+            f'Orden de Compra {orden.codigo} generada con éxito por un total de ${orden.total:,.0f} CLP.',
+        )
+        if not orden.correo_destino:
+            messages.warning(
+                request,
+                f'Atención: el proveedor {proveedor.nombre_proveedor} no tiene correo electrónico registrado. '
+                'Debes completar el correo editando la orden o la ficha del proveedor antes de poder enviarla.',
+            )
         return redirect('lista_ordenes_compra')
-
     # Parámetros iniciales preseleccionados (si se llega desde el comparador de cotizaciones)
     prov_pre = request.GET.get('proveedor')
     ins_pre = request.GET.get('insumo')
 
-    proveedores = Proveedor.objects.filter(activo=True).order_by('nombre_proveedor')
-    insumos = Insumo.objects.all().order_by('nombre')
-    tarifas = ProveedorInsumo.objects.filter(proveedor__activo=True).select_related('proveedor', 'insumo')
-
-    # Armamos un diccionario estructurado de tarifas para autocompletar en JavaScript
-    tarifas_dict = {}
-    for t in tarifas:
-        clave = f"{t.proveedor_id}_{t.insumo_id}"
-        tarifas_dict[clave] = float(t.precio_ofrecido)
-
     contexto = {
-        'proveedores': proveedores,
-        'insumos': insumos,
+        'proveedores': Proveedor.objects.filter(activo=True).order_by('nombre_proveedor'),
+        'insumos': Insumo.objects.all().order_by('nombre'),
         'prov_pre': prov_pre,
         'ins_pre': ins_pre,
-        'tarifas_json': json.dumps(tarifas_dict),
+        'tarifas_json': _tarifas_proveedores_json(),
         'codigo_sugerido': _generar_codigo_orden_compra(),
+        'orden': None,
+        'modo_edicion': False,
+    }
+    return render(request, 'core/ordenes_compra/crear.html', contexto)
+
+@admin_required
+def editar_orden_compra(request, pk):
+    """
+    Permite editar una orden de compra emitida o enviada (correo de contacto, condiciones,
+    fecha de entrega, flete y materias primas) antes de que sea recepcionada o cancelada.
+    """
+    orden = get_object_or_404(
+        OrdenCompra.objects.select_related('proveedor').prefetch_related('detalles__insumo'),
+        pk=pk,
+    )
+
+    if not orden.es_editable:
+        messages.error(
+            request,
+            f'La orden {orden.codigo} está en estado "{orden.get_estado_display()}" y ya no puede editarse.',
+        )
+        return redirect('lista_ordenes_compra')
+
+    if request.method == 'POST':
+        datos, error = _leer_y_validar_formulario_orden(request)
+        if error:
+            messages.error(request, error)
+            return redirect('editar_orden_compra', pk=orden.pk)
+
+        proveedor = datos['proveedor']
+        with transaction.atomic():
+            orden.proveedor = proveedor
+            orden.fecha_entrega_esperada = datos['fecha_entrega_esperada']
+            orden.contacto_nombre = datos['contacto_nombre']
+            orden.contacto_email = datos['contacto_email']
+            orden.contacto_telefono = datos['contacto_telefono']
+            orden.costo_flete = datos['costo_flete']
+            orden.condiciones_pago = datos['condiciones_pago']
+            orden.observaciones = datos['observaciones']
+            orden.save(update_fields=[
+                'proveedor',
+                'fecha_entrega_esperada',
+                'contacto_nombre',
+                'contacto_email',
+                'contacto_telefono',
+                'costo_flete',
+                'condiciones_pago',
+                'observaciones',
+            ])
+
+            orden.detalles.all().delete()
+            _guardar_detalles_orden(orden, datos['filas_validas'])
+
+            # Sincronizar correo en el proveedor si estaba vacío
+            if not proveedor.email and datos['contacto_email']:
+                if not Proveedor.objects.filter(email__iexact=datos['contacto_email']).exclude(pk=proveedor.pk).exists():
+                    proveedor.email = datos['contacto_email']
+                    proveedor.save(update_fields=['email'])
+
+        messages.success(
+            request,
+            f'Orden de Compra {orden.codigo} actualizada correctamente (Total: ${orden.total:,.0f} CLP).',
+        )
+        return redirect('lista_ordenes_compra')
+
+    # Asegurar que el proveedor actual aparezca en el selector incluso si fue inactivado después
+    proveedores_qs = Proveedor.objects.filter(Q(activo=True) | Q(pk=orden.proveedor_id)).order_by('nombre_proveedor')
+
+    contexto = {
+        'proveedores': proveedores_qs,
+        'insumos': Insumo.objects.all().order_by('nombre'),
+        'prov_pre': str(orden.proveedor_id),
+        'ins_pre': None,
+        'tarifas_json': _tarifas_proveedores_json(),
+        'codigo_sugerido': orden.codigo,
+        'orden': orden,
+        'modo_edicion': True,
     }
     return render(request, 'core/ordenes_compra/crear.html', contexto)
 
@@ -4154,12 +4807,34 @@ def descargar_orden_compra_pdf(request, pk):
 def enviar_orden_compra_email(request, pk):
     """
     Envía la orden de compra con el archivo PDF adjunto por correo electrónico a la molinera (RQF9).
+    Impide el envío si no existe un correo válido configurado (CP-040).
     """
-    orden = get_object_or_404(OrdenCompra.objects.select_related('proveedor', 'administrador').prefetch_related('detalles__insumo'), pk=pk)
-    destinatario = orden.contacto_email or orden.proveedor.email
+    orden = get_object_or_404(
+        OrdenCompra.objects.select_related('proveedor', 'administrador').prefetch_related('detalles__insumo'),
+        pk=pk,
+    )
 
+    if orden.estado == 'CANCELADA':
+        messages.error(request, f'No se puede enviar la orden {orden.codigo} porque se encuentra cancelada.')
+        return redirect('lista_ordenes_compra')
+
+    destinatario = orden.correo_destino
     if not destinatario:
-        messages.error(request, f'La molinera {orden.proveedor.nombre_proveedor} no registra un correo electrónico configurado.')
+        messages.error(
+            request,
+            f'No se puede enviar la orden {orden.codigo}: el proveedor {orden.proveedor.nombre_proveedor} '
+            'no tiene un correo electrónico registrado. Completa el correo del proveedor o edita la orden antes de enviarla.',
+        )
+        return redirect('lista_ordenes_compra')
+
+    try:
+        validate_email(destinatario)
+    except ValidationError:
+        messages.error(
+            request,
+            f'El correo electrónico "{destinatario}" registrado para {orden.proveedor.nombre_proveedor} no es válido. '
+            'Edita la orden o la ficha del proveedor para corregirlo antes de enviarla.',
+        )
         return redirect('lista_ordenes_compra')
 
     try:
@@ -4197,7 +4872,10 @@ Panadería Los Tres Spa
             orden.estado = 'ENVIADA'
         orden.save(update_fields=['enviada_por_email', 'fecha_envio_email', 'estado'])
 
-        messages.success(request, f'Orden de Compra {orden.codigo} enviada con éxito por correo electrónico a {destinatario} con el PDF adjunto.')
+        messages.success(
+            request,
+            f'Orden de Compra {orden.codigo} enviada con éxito por correo electrónico a {destinatario} con el PDF adjunto.',
+        )
     except Exception as e:
         messages.error(request, f'No fue posible enviar el correo a {destinatario}: {str(e)}')
 
@@ -4262,8 +4940,14 @@ def cambiar_estado_orden_compra(request, pk):
                 )
             return redirect('lista_ordenes_compra')
 
-        if orden.estado == 'CANCELADA' and nuevo_estado == 'RECEPCIONADA':
-            messages.error(request, f'No se puede recepcionar la orden {orden.codigo} porque está cancelada.')
+        if orden.estado == 'CANCELADA':
+            if nuevo_estado == 'CANCELADA':
+                messages.info(request, f'La orden {orden.codigo} ya se encontraba anulada/rechazada.')
+            else:
+                messages.error(
+                    request,
+                    f'La orden {orden.codigo} está anulada/rechazada y no puede reactivarse ni recepcionarse.',
+                )
             return redirect('lista_ordenes_compra')
 
         if nuevo_estado == 'RECEPCIONADA':
@@ -4320,6 +5004,11 @@ def cambiar_estado_orden_compra(request, pk):
         messages.success(
             request,
             f'Orden {orden.codigo} recepcionada con éxito: envases ingresados, stock actualizado y costos registrados.',
+        )
+    elif nuevo_estado == 'CANCELADA':
+        messages.warning(
+            request,
+            f'Orden {orden.codigo} anulada/rechazada. No afectará el inventario ni los totales de inversión.',
         )
     else:
         messages.success(request, f'Estado de la orden {orden.codigo} actualizado a: {orden.get_estado_display()}.')

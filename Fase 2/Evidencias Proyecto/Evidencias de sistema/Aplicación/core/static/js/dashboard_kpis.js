@@ -727,6 +727,9 @@ document.addEventListener('DOMContentLoaded', function () {
                 if (idCanvasOriginal === 'graficoProduccion') return ` Horneado: ${valor} unidades`;
                 if (idCanvasOriginal === 'graficoMargenes') return ` Margen: ${valor}%`;
                 if (idCanvasOriginal === 'graficoEntregaWeb') return ` ${ctx.label}: ${valor} pedidos`;
+                if (idCanvasOriginal === 'graficoTop5' && window.metricaTop5Actual === 'unidades') {
+                  return ` Vendidas: ${valor} unidades`;
+                }
                 return ` ${ctx.dataset.label || ctx.label || ''}: ${formatearDinero(valor)}`;
               }
               return ` ${ctx.label}: ${valor}`;
@@ -751,7 +754,12 @@ document.addEventListener('DOMContentLoaded', function () {
           beginAtZero: true,
           grid: { color: '#f0e3ce' },
           ticks: {
-            callback: (v) => '$' + (v >= 1000 ? (v / 1000) + 'k' : v)
+            callback: (v) => {
+              if (idCanvasOriginal === 'graficoTop5' && window.metricaTop5Actual === 'unidades') {
+                return v + ' un.';
+              }
+              return '$' + (v >= 1000 ? (v / 1000) + 'k' : v);
+            }
           }
         },
         y: { grid: { display: false } }
@@ -762,7 +770,15 @@ document.addEventListener('DOMContentLoaded', function () {
           beginAtZero: true,
           grid: { color: '#f0e3ce' },
           ticks: {
-            callback: (v) => typeof v === 'number' && v >= 1000 ? '$' + (v / 1000) + 'k' : v
+            callback: (v) => {
+              if (idCanvasOriginal === 'graficoProduccion') {
+                return typeof v === 'number' ? v.toLocaleString('es-CL') : v;
+              }
+              if (idCanvasOriginal === 'graficoMargenes') {
+                return v + '%';
+              }
+              return typeof v === 'number' && v >= 1000 ? '$' + (v / 1000) + 'k' : v;
+            }
           }
         },
         x: { grid: { display: false } }
@@ -879,6 +895,48 @@ document.addEventListener('DOMContentLoaded', function () {
 
   // Activamos el diseño de gráfico pequeño + modal grande en los gráficos de la página
   ['graficoCanales', 'graficoTop5', 'graficoCategorias', 'graficoEntregaWeb', 'graficoEvolucionVentas', 'graficoMargenes', 'graficoProduccion', 'graficoMolineras'].forEach(habilitarGraficoModal);
+
+  // ==========================================================================
+  // Validación de rango de fechas y sincronización de URL de exportación (CP-112)
+  // ==========================================================================
+  const inputDesde = document.getElementById('fechaDesde');
+  const inputHasta = document.getElementById('fechaHasta');
+  const formFiltroKpi = document.getElementById('formPeriodoKpi');
+  const btnExportarExcel = document.querySelector('.kpi-exportar-contenedor a');
+
+  if (formFiltroKpi && inputDesde && inputHasta) {
+    formFiltroKpi.addEventListener('submit', function (e) {
+      if (inputDesde.value && inputHasta.value && inputDesde.value > inputHasta.value) {
+        e.preventDefault();
+        if (typeof mostrarToast === 'function') {
+          mostrarToast('Rango de fechas inválido: la fecha "Desde" no puede ser posterior a la fecha "Hasta".', 'error');
+        }
+      }
+    });
+  }
+
+  if (btnExportarExcel && inputDesde && inputHasta) {
+    btnExportarExcel.addEventListener('click', function (e) {
+      const desdeVal = inputDesde.value;
+      const hastaVal = inputHasta.value;
+
+      if (desdeVal && hastaVal && desdeVal > hastaVal) {
+        e.preventDefault();
+        if (typeof mostrarToast === 'function') {
+          mostrarToast('Rango de fechas inválido: la fecha "Desde" no puede ser posterior a la fecha "Hasta".', 'error');
+        }
+        return;
+      }
+
+      if (desdeVal && hastaVal) {
+        const urlExport = new URL(btnExportarExcel.href, window.location.origin);
+        urlExport.searchParams.set('periodo', 'personalizado');
+        urlExport.searchParams.set('desde', desdeVal);
+        urlExport.searchParams.set('hasta', hastaVal);
+        btnExportarExcel.href = urlExport.toString();
+      }
+    });
+  }
 });
 
 // Función para enviar el formulario con rango de fechas personalizado
@@ -886,11 +944,15 @@ function aplicarRangoPersonalizado() {
   const desde = document.getElementById('fechaDesde').value;
   const hasta = document.getElementById('fechaHasta').value;
   if (!desde || !hasta) {
-    alert('Por favor selecciona tanto la fecha de inicio (Desde) como la de término (Hasta).');
+    if (typeof mostrarToast === 'function') {
+      mostrarToast('Por favor selecciona tanto la fecha de inicio (Desde) como la de término (Hasta).', 'warning');
+    }
     return;
   }
   if (desde > hasta) {
-    alert('La fecha Desde no puede ser posterior a la fecha Hasta.');
+    if (typeof mostrarToast === 'function') {
+      mostrarToast('Rango de fechas inválido: la fecha "Desde" no puede ser posterior a la fecha "Hasta".', 'error');
+    }
     return;
   }
   document.getElementById('inputPeriodoPersonalizado').value = 'personalizado';

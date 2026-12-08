@@ -148,11 +148,9 @@
               <td class="crud-col-id">#{{ prod.pk }}</td>
               <td class="crud-col-nombre">
                 <strong>{{ prod.nombre }}</strong>
-                {% with cat_nombre=prod.categoria.nombre|lower %}
-                  {% if not prod.ingredientes_receta and cat_nombre in "salados,pastelería,pasteleria,panadería,panaderia,empanadas,dulces" %}
-                    <span class="crud-badge receta-sin">Sin receta</span>
-                  {% endif %}
-                {% endwith %}
+                {% if not prod.ingredientes_receta and prod.es_horneado %}
+                  <span class="crud-badge receta-sin">Sin receta</span>
+                {% endif %}
                 {% if prod.descripcion %}
                   <small style="display: block; color: var(--texto-suave); font-weight: normal; margin-top: 2px;">{{ prod.descripcion|truncatewords:6 }}</small>
                 {% endif %}
@@ -162,8 +160,10 @@
               </td>
               <td class="crud-col-precio">{{ prod.precio|clp }}</td>
               <td class="crud-col-centro">
-                <strong>{{ prod.stock }}</strong> {{ prod.get_unidad_medida_display|default:prod.unidad_medida }}
-                {% if prod.stock <= prod.stock_critico %}
+                <strong>{{ prod.stock|floatformat:"-2" }}</strong> {{ prod.get_unidad_medida_display|default:prod.unidad_medida }}
+                {% if prod.stock == 0 %}
+                  <small style="display: block; color: var(--terracota); font-weight: 700;">(Sin stock)</small>
+                {% elif prod.stock <= prod.stock_critico %}
                   <small style="display: block; color: var(--terracota); font-weight: 700;">(Bajo stock)</small>
                 {% endif %}
               </td>
@@ -175,36 +175,34 @@
                 {% endif %}
               </td>
               <td class="crud-col-acciones">
-                {% with cat_nombre=prod.categoria.nombre|lower %}
-                  {% if cat_nombre in "salados,pastelería,pasteleria,panadería,panaderia,empanadas,dulces" %}
-                    <button type="button" class="crud-btn-accion" style="background-color: #7b4b2a;"
-                            onclick="abrirModalRegistrarProduccion('{{ prod.pk }}', '{{ prod.nombre|escapejs }}', true)">
-                      + Horneada
-                    </button>
-                    <a href="{% url 'receta_producto' prod.pk %}" class="crud-btn-accion crud-btn-receta">Receta</a>
-                  {% else %}
-                    <button type="button" class="crud-btn-accion" style="background-color: #7b4b2a;"
-                            onclick="abrirModalRegistrarProduccion('{{ prod.pk }}', '{{ prod.nombre|escapejs }}', false)">
-                      + Stock
-                    </button>
-                  {% endif %}
-                  <a href="{% url 'gestion_mermas' %}?item=producto-{{ prod.pk }}" class="crud-btn-accion crud-btn-merma">Merma</a>
-                  <button type="button" class="crud-btn-accion crud-btn-editar"
-                          data-pk="{{ prod.pk }}"
-                          data-nombre="{{ prod.nombre }}"
-                          data-categoria="{{ prod.categoria.pk }}"
-                          data-es-horno="{% if cat_nombre in 'salados,pastelería,pasteleria,panadería,panaderia,empanadas,dulces' %}true{% else %}false{% endif %}"
-                          data-precio="{{ prod.precio|floatformat:0 }}"
-                          data-stock="{{ prod.stock }}"
-                          data-stock-critico="{{ prod.stock_critico }}"
-                          data-unidad="{{ prod.unidad_medida }}"
-                          data-descripcion="{{ prod.descripcion|default:'' }}"
-                          data-imagen="{{ prod.imagen_url|default:'' }}"
-                          data-disponibilidad='{{ prod.disponibilidad_formulario }}'
-                          onclick="abrirModalEditarProductoBtn(this)">
-                    Editar
+                {% if prod.es_horneado %}
+                  <button type="button" class="crud-btn-accion" style="background-color: #7b4b2a;"
+                          onclick="abrirModalRegistrarProduccion('{{ prod.pk }}', '{{ prod.nombre|escapejs }}', true)">
+                    + Horneada
                   </button>
-                {% endwith %}
+                  <a href="{% url 'receta_producto' prod.pk %}" class="crud-btn-accion crud-btn-receta">Receta</a>
+                {% else %}
+                  <button type="button" class="crud-btn-accion" style="background-color: #7b4b2a;"
+                          onclick="abrirModalRegistrarProduccion('{{ prod.pk }}', '{{ prod.nombre|escapejs }}', false)">
+                    + Stock
+                  </button>
+                {% endif %}
+                <a href="{% url 'gestion_mermas' %}?item=producto-{{ prod.pk }}" class="crud-btn-accion crud-btn-merma">Merma</a>
+                <button type="button" class="crud-btn-accion crud-btn-editar"
+                        data-pk="{{ prod.pk }}"
+                        data-nombre="{{ prod.nombre }}"
+                        data-categoria="{{ prod.categoria.pk }}"
+                        data-es-horneado="{{ prod.es_horneado|yesno:'true,false' }}"
+                        data-precio="{{ prod.precio|floatformat:0 }}"
+                        data-stock="{{ prod.stock|unlocalize }}"
+                        data-stock-critico="{{ prod.stock_critico }}"
+                        data-unidad="{{ prod.unidad_medida }}"
+                        data-descripcion="{{ prod.descripcion|default:'' }}"
+                        data-imagen="{{ prod.imagen_url|default:'' }}"
+                        data-disponibilidad='{{ prod.disponibilidad_formulario }}'
+                        onclick="abrirModalEditarProductoBtn(this)">
+                  Editar
+                </button>
                 {% if prod.activo %}
                   <button type="button" class="crud-btn-accion crud-btn-eliminar"
                           onclick="abrirModalInactivarProducto('{{ prod.pk }}', '{{ prod.nombre|escapejs }}')">
@@ -317,14 +315,14 @@
 <!-- MODALES DE INSUMOS                         -->
 <!-- ========================================== -->
 
-<!-- MODAL 1: Agregar Insumo (el material con su primer envase; el stock parte con lo que trae) -->
+<!-- MODAL 1: Agregar Insumo (el material con sus envases iniciales) -->
 <div class="crud-modal-backdrop" id="modalAgregarInsumo" role="dialog" aria-modal="true" aria-labelledby="tituloModalAgregarInsumo" style="display: none;">
   <div class="crud-modal-caja">
     <div class="crud-modal-header">
       <h3 id="tituloModalAgregarInsumo">Agregar Nuevo Insumo</h3>
       <button type="button" class="crud-modal-cerrar" onclick="cerrarModalAgregarInsumo()">&times;</button>
     </div>
-    <form method="post" action="{% url 'crear_insumo' %}" class="insumo-form" id="formAgregarInsumo" data-insumo-modo="agregar">
+    <form method="post" action="{% url 'crear_insumo' %}" class="insumo-form" id="formAgregarInsumo" data-insumo-modo="agregar" autocomplete="off">
       {% csrf_token %}
       <input type="hidden" name="next" value="{{ request.path }}?tab=insumos">
       <div class="crud-modal-cuerpo">
@@ -338,16 +336,18 @@
           <div class="crud-form-grupo">
             <label for="insumo_nombre">Nombre del producto:</label>
             <input type="text" id="insumo_nombre" name="nombre" required maxlength="100" class="crud-input"
-                   placeholder="Ej: Huevo blanco grande">
+                   placeholder="Ej: Polvo de hornear o Huevo blanco">
           </div>
         </div>
+
         <div class="crud-form-fila-doble insumo-fila-campos">
           <div class="crud-form-grupo">
-            <label for="insumoTipoEnvase">Tipo de envase:</label>
+            <label for="insumoTipoEnvase">Formato de compra:</label>
             <div style="display: flex; gap: 6px;">
               <select id="insumoTipoEnvase" name="tipo_envase" class="crud-input" style="flex: 1;" required
+                      data-insumo-tipo
                       onchange="actualizarEstadoBtnEliminarEnvase('insumoTipoEnvase', 'btnEliminarTipoEnvase')">
-                <option value="" disabled selected>Selecciona un envase</option>
+                <option value="" disabled selected>Ej. Display, Saco, Caja, Bidón</option>
                 {% for te in tipos_envase %}
                   <option value="{{ te.nombre }}" data-id="{{ te.pk }}">{{ te.nombre }}</option>
                 {% endfor %}
@@ -373,22 +373,39 @@
             </select>
           </div>
         </div>
+
         <div class="crud-form-fila-doble insumo-fila-campos">
           <div class="crud-form-grupo">
-            <label for="insumo_contenido">Cantidad del envase:</label>
+            <label for="insumo_contenido">Unidades / Contenido por formato:</label>
             <div class="insumo-con-unidad">
               <input type="number" id="insumo_contenido" name="kilos_por_saco" min="0.01" step="0.01"
                      onkeydown="if(['-', '+', 'e', 'E'].includes(event.key)) event.preventDefault();" 
-                     required class="crud-input" placeholder="Ej: 180" data-insumo-contenido>
+                     required class="crud-input" placeholder="Ej: 20 o 25" data-insumo-contenido>
               <span class="insumo-con-unidad__sufijo" data-insumo-sufijo>kg</span>
             </div>
           </div>
           <div class="crud-form-grupo">
-            <label for="insumo_precio_saco">Precio total del envase:</label>
+            <label for="insumo_precio_saco">Precio por formato ($CLP):</label>
             <input type="text" id="insumo_precio_saco" name="precio_saco" required class="crud-input input-precio"
                    placeholder="$ 0" data-insumo-precio>
           </div>
         </div>
+
+        <!-- NUEVA FILA: Stock inicial (Nº de displays/sacos) + Stock Total Calculado en vivo -->
+        <div class="crud-form-fila-doble insumo-fila-campos" style="align-items: end;">
+          <div class="crud-form-grupo">
+            <label for="insumo_cantidad_envases">Stock inicial (Nº de displays/sacos):</label>
+            <input type="number" id="insumo_cantidad_envases" name="cantidad_envases" min="1" max="100" step="1" value="1"
+                   onkeydown="if(['-', '+', 'e', 'E', '.', ','].includes(event.key)) event.preventDefault();"
+                   required class="crud-input" data-insumo-cuantos>
+          </div>
+          <div class="crud-form-grupo">
+            <div id="insumo_stock_total_box" style="background-color: #faf6f0; border: 1px solid #e6d5bc; border-radius: 6px; padding: 9px 12px; font-weight: 700; color: var(--cafe-oscuro); text-align: center;">
+              Stock Total: <span id="insumo_stock_total_valor">0 kg</span>
+            </div>
+          </div>
+        </div>
+
         <div class="crud-form-fila-doble insumo-fila-campos">
           <div class="crud-form-grupo">
             <label for="insumo_precio_unidad">Precio estimado por unidad:</label>
@@ -404,12 +421,13 @@
             </select>
           </div>
         </div>
+
         <div class="crud-form-fila-doble insumo-fila-campos">
           <div class="crud-form-grupo">
             <label for="insumo_stock_minimo">Stock mínimo de alerta:</label>
             <div class="insumo-con-unidad">
               <input type="number" id="insumo_stock_minimo" name="stock_minimo" min="0" step="0.01" value="5"
-                     onkeydown="if(['-', '+', 'e', 'E'].includes(event.key)) event.preventDefault();"
+                     data-insumo-stock-minimo onkeydown="if(['-', '+', 'e', 'E'].includes(event.key)) event.preventDefault();"
                      required class="crud-input" placeholder="Ej: 5">
               <span class="insumo-con-unidad__sufijo" data-insumo-sufijo>kg</span>
             </div>
@@ -427,7 +445,8 @@
             </div>
           </div>
         </div>
-        <!-- "El insumo queda con 1 caja de 180 un. en stock..." (crud_inventario.js) -->
+
+        <!-- "El insumo queda con 3 × display de 20 un. (60 un. en total)." -->
         <p class="insumo-resumen" data-insumo-resumen aria-live="polite"></p>
       </div>
       <div class="crud-modal-footer">
@@ -445,7 +464,7 @@
       <h3 id="tituloModalEditarInsumo">Editar Insumo</h3>
       <button type="button" class="crud-modal-cerrar" onclick="cerrarModalEditarInsumo()">&times;</button>
     </div>
-    <form id="formEditarInsumo" method="post" action="" class="insumo-form" data-insumo-modo="editar">
+    <form id="formEditarInsumo" method="post" action="" class="insumo-form" data-insumo-modo="editar" autocomplete="off">
       {% csrf_token %}
       <input type="hidden" name="next" value="{{ request.path }}?tab=insumos">
       <!-- Sin "name": solo para calcular el precio por unidad del envase de referencia -->
@@ -492,7 +511,7 @@
           <div class="crud-form-grupo">
             <label for="edit_insumo_stock_minimo">Stock mínimo de alerta:</label>
             <input type="number" id="edit_insumo_stock_minimo" name="stock_minimo" min="0" step="0.01"
-                   onkeydown="if(['-', '+', 'e', 'E'].includes(event.key)) event.preventDefault();"
+                   data-insumo-stock-minimo onkeydown="if(['-', '+', 'e', 'E'].includes(event.key)) event.preventDefault();"
                    required class="crud-input" placeholder="Ej: 5">
           </div>
           <div class="crud-form-grupo">
@@ -528,7 +547,7 @@
       <h3 id="envase_titulo">Agregar envases</h3>
       <button type="button" class="crud-modal-cerrar" onclick="cerrarModalAgregarEnvase()">&times;</button>
     </div>
-    <form id="formAgregarEnvase" method="post" action="" class="insumo-form" data-insumo-modo="envase">
+    <form id="formAgregarEnvase" method="post" action="" class="insumo-form" data-insumo-modo="envase" autocomplete="off">
       {% csrf_token %}
       <input type="hidden" name="next" value="{{ request.path }}?tab=insumos">
       <!-- Sin "name": son los datos del insumo, solo para el resumen -->
@@ -562,7 +581,7 @@
       <h3 id="tituloModalEliminarInsumo">Eliminar Insumo</h3>
       <button type="button" class="crud-modal-cerrar" onclick="cerrarModalEliminarInsumo()">&times;</button>
     </div>
-    <form id="formEliminarInsumo" method="post" action="">
+    <form id="formEliminarInsumo" method="post" action="" autocomplete="off">
       {% csrf_token %}
       <input type="hidden" name="next" value="{{ request.path }}?tab=insumos">
       <div class="crud-modal-cuerpo" style="text-align: center; padding: 24px 16px;">
@@ -592,7 +611,7 @@
       <h3 id="tituloModalAgregarProducto">Registrar Nuevo Producto de Venta</h3>
       <button type="button" class="crud-modal-cerrar" onclick="cerrarModalAgregarProducto()">&times;</button>
     </div>
-    <form method="post" action="{% url 'crear_producto' %}" enctype="multipart/form-data">
+    <form id="formAgregarProducto" method="post" action="{% url 'crear_producto' %}" enctype="multipart/form-data" autocomplete="off">
       {% csrf_token %}
       <input type="hidden" name="next" value="{{ request.path }}?tab=productos">
       <div class="crud-modal-cuerpo">
@@ -608,7 +627,7 @@
                       onchange="actualizarEstadoBtnEliminarCat('prod_categoria', 'btnEliminarCatProd')">
                 <option value="">Selecciona categoría</option>
                 {% for cat in categorias_productos %}
-                  <option value="{{ cat.pk }}">{{ cat.nombre }}</option>
+                  <option value="{{ cat.pk }}" data-es-horneado="{{ cat.es_horno|yesno:'true,false' }}">{{ cat.nombre }}</option>
                 {% endfor %}
               </select>
               <button type="button" class="crud-btn-accion"
@@ -648,8 +667,9 @@
                  onkeydown="if(['-', '+', 'e', 'E', '.', ','].includes(event.key)) event.preventDefault();">
         </div>
         <div class="crud-form-grupo">
-          <label for="prod_imagen_archivo">Imagen del Producto (Subir archivo):</label>
-          <input type="file" id="prod_imagen_archivo" name="imagen_archivo" class="crud-input" accept="image/png, image/jpeg, image/webp">
+          <label for="prod_imagen_archivo">Imagen del Producto (PNG, JPG, JPEG, WEBP · máx. 5 MB):</label>
+          <input type="file" id="prod_imagen_archivo" name="imagen_archivo" class="crud-input" accept=".png,.jpg,.jpeg,.webp,image/png,image/jpeg,image/webp">
+          <small id="prod_imagen_error" style="display: none; color: var(--terracota, #b83227); font-weight: 600; margin-top: 4px;"></small>
         </div>
         <div class="crud-form-grupo">
           <label for="prod_imagen">O ruta/URL manual (opcional):</label>
@@ -676,7 +696,7 @@
       <h3 id="tituloModalEditarProducto">Editar Producto de Venta</h3>
       <button type="button" class="crud-modal-cerrar" onclick="cerrarModalEditarProducto()">&times;</button>
     </div>
-    <form id="formEditarProducto" method="post" action="" enctype="multipart/form-data">
+    <form id="formEditarProducto" method="post" action="" enctype="multipart/form-data" autocomplete="off">
       {% csrf_token %}
       <input type="hidden" name="next" value="{{ request.path }}?tab=productos">
       <div class="crud-modal-cuerpo">
@@ -692,7 +712,7 @@
                       onchange="actualizarEstadoBtnEliminarCat('edit_prod_categoria', 'btnEliminarCatEditProd')">
                 <option value="">Selecciona categoría</option>
                 {% for cat in categorias_productos %}
-                  <option value="{{ cat.pk }}">{{ cat.nombre }}</option>
+                  <option value="{{ cat.pk }}" data-es-horneado="{{ cat.es_horno|yesno:'true,false' }}">{{ cat.nombre }}</option>
                 {% endfor %}
               </select>
               <button type="button" class="crud-btn-accion"
@@ -755,8 +775,9 @@
           </small>
         </div>
         <div class="crud-form-grupo">
-          <label for="edit_prod_imagen_archivo">Subir nueva imagen (PNG, JPG, WEBP · máx. 5 MB):</label>
-          <input type="file" id="edit_prod_imagen_archivo" name="imagen_archivo" class="crud-input" accept="image/png, image/jpeg, image/webp">
+          <label for="edit_prod_imagen_archivo">Subir nueva imagen (PNG, JPG, JPEG, WEBP · máx. 5 MB):</label>
+          <input type="file" id="edit_prod_imagen_archivo" name="imagen_archivo" class="crud-input" accept=".png,.jpg,.jpeg,.webp,image/png,image/jpeg,image/webp">
+          <small id="edit_prod_imagen_error" style="display: none; color: var(--terracota, #b83227); font-weight: 600; margin-top: 4px;"></small>
         </div>
         <div class="crud-form-grupo">
           <label for="edit_prod_imagen">O ruta/URL manual (opcional):</label>
@@ -783,7 +804,7 @@
       <h3 id="produccion_modal_titulo">Registrar Producción Diaria (Hornada)</h3>
       <button type="button" class="crud-modal-cerrar" onclick="cerrarModalRegistrarProduccion()">&times;</button>
     </div>
-    <form id="formRegistrarProduccion" method="post" action="">
+    <form id="formRegistrarProduccion" method="post" action="" autocomplete="off">
       {% csrf_token %}
       <input type="hidden" name="next" value="{{ request.path }}?tab=productos">
       <div class="crud-modal-cuerpo">
@@ -815,7 +836,7 @@
       <h3 id="tituloModalInactivarProducto">Inactivar Producto</h3>
       <button type="button" class="crud-modal-cerrar" onclick="cerrarModalInactivarProducto()">&times;</button>
     </div>
-    <form id="formInactivarProducto" method="post" action="">
+    <form id="formInactivarProducto" method="post" action="" autocomplete="off">
       {% csrf_token %}
       <input type="hidden" name="next" value="{{ request.path }}?tab=productos">
       <div class="crud-modal-cuerpo" style="text-align: center; padding: 24px 16px;">
@@ -844,7 +865,7 @@
       <h3 id="tituloModalActivarProducto">Activar Producto</h3>
       <button type="button" class="crud-modal-cerrar" onclick="cerrarModalActivarProducto()">&times;</button>
     </div>
-    <form id="formActivarProducto" method="post" action="">
+    <form id="formActivarProducto" method="post" action="" autocomplete="off">
       {% csrf_token %}
       <input type="hidden" name="next" value="{{ request.path }}?tab=productos">
       <div class="crud-modal-cuerpo" style="text-align: center; padding: 24px 16px;">
@@ -873,13 +894,24 @@
       <h3 id="tituloModalCategoria">Nueva Categoría de Producto</h3>
       <button type="button" class="crud-modal-cerrar" onclick="cerrarModalAgregarCategoria()">&times;</button>
     </div>
-    <form method="post" action="{% url 'crear_categoria' %}">
+    <form method="post" action="{% url 'crear_categoria' %}" autocomplete="off">
       {% csrf_token %}
       <input type="hidden" name="next" value="{{ request.path }}?tab=productos">
       <div class="crud-modal-cuerpo">
         <div class="crud-form-grupo">
           <label for="cat_nombre">Nombre de la Categoría:</label>
           <input type="text" id="cat_nombre" name="nombre" required class="crud-input" placeholder="Ej: Panes de Masa Madre">
+        </div>
+        <div class="crud-form-grupo">
+          <label style="display: flex; align-items: flex-start; gap: 10px; cursor: pointer; background: #faf6f0; padding: 10px 12px; border: 1px solid #e6d5bc; border-radius: 8px;">
+            <input type="checkbox" id="cat_es_horno" name="es_horno" value="1" checked style="margin-top: 3px; accent-color: #7b4b2a;">
+            <span>
+              <strong style="display: block; color: var(--cafe-oscuro);">Producto de horno / elaboración propia</strong>
+              <small style="display: block; color: var(--texto-suave); font-weight: normal; line-height: 1.35;">
+                Habilita <strong>+ Horneada</strong> y asignación de <strong>Receta</strong> (descuenta insumos). Si se desmarca, usará ingreso directo con <strong>+ Stock</strong>.
+              </small>
+            </span>
+          </label>
         </div>
         <div class="crud-form-grupo">
           <label for="cat_desc">Descripción (Opcional):</label>
@@ -902,7 +934,7 @@
       <h3 id="tituloModalTipoEnvase">Nuevo Tipo de Envase</h3>
       <button type="button" class="crud-modal-cerrar" onclick="cerrarModalAgregarTipoEnvase()">&times;</button>
     </div>
-    <form method="post" action="{% url 'crear_tipo_envase' %}">
+    <form method="post" action="{% url 'crear_tipo_envase' %}" autocomplete="off">
       {% csrf_token %}
       <input type="hidden" name="next" value="{{ request.path }}?tab=insumos">
       <div class="crud-modal-cuerpo">
@@ -930,7 +962,7 @@
       <h3 id="tituloModalProveedor">Registrar Nuevo Proveedor</h3>
       <button type="button" class="crud-modal-cerrar" onclick="cerrarModalAgregarProveedor()">&times;</button>
     </div>
-    <form method="post" action="{% url 'crear_proveedor' %}">
+    <form method="post" action="{% url 'crear_proveedor' %}" autocomplete="off">
       {% csrf_token %}
       <input type="hidden" name="next" value="{{ request.path }}?tab=proveedores">
       <div class="crud-modal-cuerpo">
@@ -988,7 +1020,7 @@
       <h3 id="tituloModalEditarProveedor">Editar Proveedor</h3>
       <button type="button" class="crud-modal-cerrar" onclick="cerrarModalEditarProveedor()">&times;</button>
     </div>
-    <form id="formEditarProveedor" method="post" action="">
+    <form id="formEditarProveedor" method="post" action="" autocomplete="off">
       {% csrf_token %}
       <input type="hidden" name="next" value="{{ request.path }}?tab=proveedores">
       <div class="crud-modal-cuerpo">
@@ -1046,7 +1078,7 @@
       <h3 id="tituloModalInactivarProveedor">Inactivar Proveedor</h3>
       <button type="button" class="crud-modal-cerrar" onclick="cerrarModalInactivarProveedor()">&times;</button>
     </div>
-    <form id="formInactivarProveedor" method="post" action="">
+    <form id="formInactivarProveedor" method="post" action="" autocomplete="off">
       {% csrf_token %}
       <input type="hidden" name="next" value="{{ request.path }}?tab=proveedores">
       <div class="crud-modal-cuerpo" style="text-align: center; padding: 24px 16px;">
@@ -1075,7 +1107,7 @@
       <h3 id="tituloModalActivarProveedor">Activar Proveedor</h3>
       <button type="button" class="crud-modal-cerrar" onclick="cerrarModalActivarProveedor()">&times;</button>
     </div>
-    <form id="formActivarProveedor" method="post" action="">
+    <form id="formActivarProveedor" method="post" action="" autocomplete="off">
       {% csrf_token %}
       <input type="hidden" name="next" value="{{ request.path }}?tab=proveedores">
       <div class="crud-modal-cuerpo" style="text-align: center; padding: 24px 16px;">

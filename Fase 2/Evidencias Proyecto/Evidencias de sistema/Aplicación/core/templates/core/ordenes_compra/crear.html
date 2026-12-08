@@ -2,7 +2,7 @@
 {% load formato %}
 {% load static %}
 
-{% block titulo %}Generar Orden de Compra (RQF9){% endblock %}
+{% block titulo %}{% if modo_edicion %}Editar Orden {{ orden.codigo }}{% else %}Generar Orden de Compra{% endif %} (RQF9){% endblock %}
 
 {% block contenido %}
 <div class="admin-contenedor">
@@ -16,14 +16,22 @@
     <div class="crud-cabecera-fila" style="border-bottom: 1px solid #f0e6dd; padding-bottom: 16px; margin-bottom: 24px;">
       <div style="display: flex; align-items: center; gap: 8px;">
         <span style="background: #f7ede2; color: var(--cafe-oscuro); font-size: 0.76rem; font-weight: 700; padding: 3px 8px; border-radius: 6px; border: 1px solid #e8d7be;">RQF9</span>
-        <h1 class="crud-titulo-principal" style="margin: 0;">Generar Orden de Compra a Molinera</h1>
+        <h1 class="crud-titulo-principal" style="margin: 0;">
+          {% if modo_edicion %}Editar Orden de Compra {{ orden.codigo }}{% else %}Generar Orden de Compra a Molinera{% endif %}
+        </h1>
       </div>
       <p class="cotiz__bajada" style="margin-top: 6px; margin-bottom: 0;">
-        Complete los datos requeridos para emitir la orden formal. El documento PDF se generará con el formato oficial de la panadería y quedará listo para su envío por correo electrónico.
+        {% if modo_edicion %}
+          Actualiza los datos de contacto, correo electrónico de despacho, condiciones o materias primas de la orden antes de su envío o recepción.
+        {% else %}
+          Complete los datos requeridos para emitir la orden formal. El documento PDF se generará con el formato oficial de la panadería y quedará listo para su envío por correo electrónico.
+        {% endif %}
       </p>
     </div>
 
-    <form method="post" id="formOrdenCompra" data-tarifas="{{ tarifas_json|escapejs }}">
+    <form method="post" id="formOrdenCompra"
+          data-tarifas="{{ tarifas_json|escapejs }}"
+          data-modo-edicion="{% if modo_edicion %}1{% else %}0{% endif %}">
       {% csrf_token %}
 
       <!-- BLOQUE 1: DATOS DE LA MOLINERA Y CONTACTO -->
@@ -31,6 +39,11 @@
         <h2 style="font-size: 1.1rem; color: var(--cafe-oscuro); font-family: 'Young Serif', serif; margin-top: 0; margin-bottom: 16px;">
           1. Datos de la Molinera y Condiciones de Entrega
         </h2>
+
+        <div id="avisoProveedorSinCorreo" hidden
+             style="background: #fef3c7; border: 1px solid #f59e0b; color: #92400e; padding: 10px 14px; border-radius: 8px; font-size: 0.88rem; margin-bottom: 16px;">
+          <strong>⚠️ Proveedor sin correo electrónico registrado:</strong> puedes emitir o guardar la orden, pero deberás ingresar un correo electrónico válido aquí o en la ficha del proveedor antes de poder enviarla por email.
+        </div>
 
         <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 18px;">
 
@@ -59,7 +72,9 @@
             <label for="id_contacto_nombre" style="display: block; font-weight: 700; font-size: 0.88rem; color: var(--cafe-oscuro); margin-bottom: 6px;">
               Nombre del Contacto / Ventas
             </label>
-            <input type="text" name="contacto_nombre" id="id_contacto_nombre" placeholder="Ej: Juan Pérez - Despachos" style="width: 100%; padding: 10px 12px; border: 1px solid #cca993; border-radius: 6px; font-size: 0.95rem;">
+            <input type="text" name="contacto_nombre" id="id_contacto_nombre"
+                   value="{{ orden.contacto_nombre|default:'' }}"
+                   placeholder="Ej: Juan Pérez - Despachos" autocomplete="off" style="width: 100%; padding: 10px 12px; border: 1px solid #cca993; border-radius: 6px; font-size: 0.95rem;">
           </div>
 
           <!-- Correo de Notificación -->
@@ -67,7 +82,10 @@
             <label for="id_contacto_email" style="display: block; font-weight: 700; font-size: 0.88rem; color: var(--cafe-oscuro); margin-bottom: 6px;">
               Correo Electrónico (Para envío de PDF)
             </label>
-            <input type="email" name="contacto_email" id="id_contacto_email" placeholder="ventas@molinera.cl" style="width: 100%; padding: 10px 12px; border: 1px solid #cca993; border-radius: 6px; font-size: 0.95rem;">
+            <input type="email" name="contacto_email" id="id_contacto_email"
+                   value="{{ orden.correo_destino|default:'' }}"
+                   oninput="verificarEstadoCorreoProveedor()"
+                   placeholder="ventas@molinera.cl" autocomplete="off" style="width: 100%; padding: 10px 12px; border: 1px solid #cca993; border-radius: 6px; font-size: 0.95rem;">
           </div>
 
           <!-- Teléfono de Contacto -->
@@ -75,7 +93,9 @@
             <label for="id_contacto_telefono" style="display: block; font-weight: 700; font-size: 0.88rem; color: var(--cafe-oscuro); margin-bottom: 6px;">
               Teléfono de Contacto / Despacho
             </label>
-            <input type="text" name="contacto_telefono" id="id_contacto_telefono" placeholder="+56 9 8765 4321" style="width: 100%; padding: 10px 12px; border: 1px solid #cca993; border-radius: 6px; font-size: 0.95rem;">
+            <input type="text" name="contacto_telefono" id="id_contacto_telefono"
+                   value="{{ orden.contacto_telefono|default:'' }}"
+                   placeholder="+56 9 8765 4321" autocomplete="off" style="width: 100%; padding: 10px 12px; border: 1px solid #cca993; border-radius: 6px; font-size: 0.95rem;">
           </div>
 
           <!-- Fecha Estimada de Entrega -->
@@ -83,7 +103,9 @@
             <label for="id_fecha_entrega" style="display: block; font-weight: 700; font-size: 0.88rem; color: var(--cafe-oscuro); margin-bottom: 6px;">
               Fecha Estimada de Entrega Requerida
             </label>
-            <input type="date" name="fecha_entrega_esperada" id="id_fecha_entrega" style="width: 100%; padding: 10px 12px; border: 1px solid #cca993; border-radius: 6px; font-size: 0.95rem;">
+            <input type="date" name="fecha_entrega_esperada" id="id_fecha_entrega"
+                   value="{% if orden and orden.fecha_entrega_esperada %}{{ orden.fecha_entrega_esperada|date:'Y-m-d' }}{% endif %}"
+                   style="width: 100%; padding: 10px 12px; border: 1px solid #cca993; border-radius: 6px; font-size: 0.95rem;">
           </div>
 
           <!-- Condiciones de Pago -->
@@ -92,10 +114,10 @@
               Condiciones de Pago
             </label>
             <select name="condiciones_pago" id="id_condiciones_pago" style="width: 100%; padding: 10px 12px; border: 1px solid #cca993; border-radius: 6px; background: #ffffff; font-size: 0.95rem;">
-              <option value="Transferencia contra entrega">Transferencia bancaria contra entrega</option>
-              <option value="Crédito 30 días">Crédito factura a 30 días</option>
-              <option value="Crédito 15 días">Crédito factura a 15 días</option>
-              <option value="Contado / Pago anticipado">Pago anticipado 100%</option>
+              <option value="Transferencia contra entrega" {% if orden.condiciones_pago == 'Transferencia contra entrega' %}selected{% endif %}>Transferencia bancaria contra entrega</option>
+              <option value="Crédito 30 días" {% if orden.condiciones_pago == 'Crédito 30 días' %}selected{% endif %}>Crédito factura a 30 días</option>
+              <option value="Crédito 15 días" {% if orden.condiciones_pago == 'Crédito 15 días' %}selected{% endif %}>Crédito factura a 15 días</option>
+              <option value="Contado / Pago anticipado" {% if orden.condiciones_pago == 'Contado / Pago anticipado' %}selected{% endif %}>Pago anticipado 100%</option>
             </select>
           </div>
 
@@ -126,45 +148,88 @@
               </tr>
             </thead>
             <tbody id="cuerpoTablaItems">
-              <!-- Fila 1 inicial -->
-              <tr class="fila-insumo" style="border-bottom: 1px solid #f3ece4;">
-                <td style="padding: 10px 6px;">
-                  <select name="insumo_id[]" required onchange="actualizarPrecioFila(this)" style="width: 100%; padding: 8px 10px; border: 1px solid #d4c2b2; border-radius: 6px; font-size: 0.9rem;">
-                    <option value="">-- Seleccionar insumo --</option>
-                    {% for ins in insumos %}
-                      <option value="{{ ins.pk }}" 
-                        data-precio="{{ ins.precio_saco|default:0 }}"
-                        data-kilos="{{ ins.kilos_por_saco|default:25 }}"
-                        data-envase="{{ ins.envase_referencia }}"
-                        data-unidad="{{ ins.unidad }}"
-                        {% if ins_pre == ins.pk|stringformat:"s" %}selected{% endif %}>
-                        {{ ins.nombre }} ({{ ins.kilos_por_saco|floatformat:"-2" }} {{ ins.unidad }}/{{ ins.envase_referencia }})
-                      </option>
-                    {% endfor %}
-                  </select>
-                </td>
-                <td style="padding: 10px 6px; text-align: center;">
-                  <div style="display: inline-flex; align-items: center; gap: 4px;">
-                    <input type="number" name="cantidad_sacos[]" min="1" value="5" required oninput="calcularTotales()" style="width: 72px; padding: 8px; border: 1px solid #d4c2b2; border-radius: 6px; text-align: center; font-size: 0.9rem;">
-                    <small class="etiqueta-envase-fila" style="color: var(--texto-suave); font-weight: 600;">env.</small>
-                  </div>
-                </td>
-                <td style="padding: 10px 6px; text-align: center;">
-                  <div style="display: inline-flex; align-items: center; gap: 4px;">
-                    <input type="number" step="0.1" name="kilos_por_saco[]" value="25.0" required oninput="calcularTotales()" style="width: 72px; padding: 8px; border: 1px solid #d4c2b2; border-radius: 6px; text-align: center; font-size: 0.9rem;">
-                    <small class="etiqueta-unidad-fila" style="color: var(--texto-suave); font-weight: 600;">kg</small>
-                  </div>
-                </td>
-                <td style="padding: 10px 6px; text-align: right;">
-                  <input type="number" step="1" name="precio_unitario[]" value="0" required oninput="calcularTotales()" style="width: 110px; padding: 8px; border: 1px solid #d4c2b2; border-radius: 6px; text-align: right; font-size: 0.9rem;">
-                </td>
-                <td style="padding: 10px 6px; text-align: right; font-weight: 700; color: var(--cafe-oscuro);">
-                  <span class="subtotal-fila">$0</span>
-                </td>
-                <td style="padding: 10px 6px; text-align: center;">
-                  <button type="button" onclick="eliminarFila(this)" style="background: none; border: none; color: #dc2626; cursor: pointer; font-size: 1.1rem;" title="Eliminar fila">&times;</button>
-                </td>
-              </tr>
+              {% if modo_edicion and orden.detalles.all %}
+                {% for det in orden.detalles.all %}
+                  <tr class="fila-insumo" style="border-bottom: 1px solid #f3ece4;">
+                    <td style="padding: 10px 6px;">
+                      <select name="insumo_id[]" required onchange="actualizarPrecioFila(this)" style="width: 100%; padding: 8px 10px; border: 1px solid #d4c2b2; border-radius: 6px; font-size: 0.9rem;">
+                        <option value="">-- Seleccionar insumo --</option>
+                        {% for ins in insumos %}
+                          <option value="{{ ins.pk }}" 
+                            data-precio="{{ ins.precio_saco|default:0 }}"
+                            data-kilos="{{ ins.kilos_por_saco|default:25 }}"
+                            data-envase="{{ ins.envase_referencia }}"
+                            data-unidad="{{ ins.unidad }}"
+                            {% if det.insumo_id == ins.pk %}selected{% endif %}>
+                            {{ ins.nombre }} ({{ ins.kilos_por_saco|floatformat:"-2" }} {{ ins.unidad }}/{{ ins.envase_referencia }})
+                          </option>
+                        {% endfor %}
+                      </select>
+                    </td>
+                    <td style="padding: 10px 6px; text-align: center;">
+                      <div style="display: inline-flex; align-items: center; gap: 4px;">
+                        <input type="number" name="cantidad_sacos[]" min="1" value="{{ det.cantidad_sacos }}" required oninput="calcularTotales()" style="width: 72px; padding: 8px; border: 1px solid #d4c2b2; border-radius: 6px; text-align: center; font-size: 0.9rem;">
+                        <small class="etiqueta-envase-fila" style="color: var(--texto-suave); font-weight: 600;">{{ det.insumo.envase_referencia }}(s)</small>
+                      </div>
+                    </td>
+                    <td style="padding: 10px 6px; text-align: center;">
+                      <div style="display: inline-flex; align-items: center; gap: 4px;">
+                        <input type="number" step="{% if det.insumo.unidad == 'un.' %}1{% else %}0.1{% endif %}" min="{% if det.insumo.unidad == 'un.' %}1{% else %}0.1{% endif %}" name="kilos_por_saco[]" value="{{ det.kilos_por_saco|stringformat:'g' }}" required oninput="calcularTotales()" style="width: 72px; padding: 8px; border: 1px solid #d4c2b2; border-radius: 6px; text-align: center; font-size: 0.9rem;">
+                        <small class="etiqueta-unidad-fila" style="color: var(--texto-suave); font-weight: 600;">{{ det.insumo.unidad }}</small>
+                      </div>
+                    </td>
+                    <td style="padding: 10px 6px; text-align: right;">
+                      <input type="number" step="1" min="0" name="precio_unitario[]" value="{{ det.precio_unitario|floatformat:0 }}" required oninput="calcularTotales()" style="width: 110px; padding: 8px; border: 1px solid #d4c2b2; border-radius: 6px; text-align: right; font-size: 0.9rem;">
+                    </td>
+                    <td style="padding: 10px 6px; text-align: right; font-weight: 700; color: var(--cafe-oscuro);">
+                      <span class="subtotal-fila">{{ det.subtotal|clp }}</span>
+                    </td>
+                    <td style="padding: 10px 6px; text-align: center;">
+                      <button type="button" onclick="eliminarFila(this)" style="background: none; border: none; color: #dc2626; cursor: pointer; font-size: 1.1rem;" title="Eliminar fila">&times;</button>
+                    </td>
+                  </tr>
+                {% endfor %}
+              {% else %}
+                <!-- Fila 1 inicial -->
+                <tr class="fila-insumo" style="border-bottom: 1px solid #f3ece4;">
+                  <td style="padding: 10px 6px;">
+                    <select name="insumo_id[]" required onchange="actualizarPrecioFila(this)" style="width: 100%; padding: 8px 10px; border: 1px solid #d4c2b2; border-radius: 6px; font-size: 0.9rem;">
+                      <option value="">-- Seleccionar insumo --</option>
+                      {% for ins in insumos %}
+                        <option value="{{ ins.pk }}" 
+                          data-precio="{{ ins.precio_saco|default:0 }}"
+                          data-kilos="{{ ins.kilos_por_saco|default:25 }}"
+                          data-envase="{{ ins.envase_referencia }}"
+                          data-unidad="{{ ins.unidad }}"
+                          {% if ins_pre == ins.pk|stringformat:"s" %}selected{% endif %}>
+                          {{ ins.nombre }} ({{ ins.kilos_por_saco|floatformat:"-2" }} {{ ins.unidad }}/{{ ins.envase_referencia }})
+                        </option>
+                      {% endfor %}
+                    </select>
+                  </td>
+                  <td style="padding: 10px 6px; text-align: center;">
+                    <div style="display: inline-flex; align-items: center; gap: 4px;">
+                      <input type="number" name="cantidad_sacos[]" min="1" value="5" required oninput="calcularTotales()" style="width: 72px; padding: 8px; border: 1px solid #d4c2b2; border-radius: 6px; text-align: center; font-size: 0.9rem;">
+                      <small class="etiqueta-envase-fila" style="color: var(--texto-suave); font-weight: 600;">env.</small>
+                    </div>
+                  </td>
+                  <td style="padding: 10px 6px; text-align: center;">
+                    <div style="display: inline-flex; align-items: center; gap: 4px;">
+                      <input type="number" step="0.1" min="0.1" name="kilos_por_saco[]" value="25.0" required oninput="calcularTotales()" style="width: 72px; padding: 8px; border: 1px solid #d4c2b2; border-radius: 6px; text-align: center; font-size: 0.9rem;">
+                      <small class="etiqueta-unidad-fila" style="color: var(--texto-suave); font-weight: 600;">kg</small>
+                    </div>
+                  </td>
+                  <td style="padding: 10px 6px; text-align: right;">
+                    <input type="number" step="1" min="0" name="precio_unitario[]" value="0" required oninput="calcularTotales()" style="width: 110px; padding: 8px; border: 1px solid #d4c2b2; border-radius: 6px; text-align: right; font-size: 0.9rem;">
+                  </td>
+                  <td style="padding: 10px 6px; text-align: right; font-weight: 700; color: var(--cafe-oscuro);">
+                    <span class="subtotal-fila">$0</span>
+                  </td>
+                  <td style="padding: 10px 6px; text-align: center;">
+                    <button type="button" onclick="eliminarFila(this)" style="background: none; border: none; color: #dc2626; cursor: pointer; font-size: 1.1rem;" title="Eliminar fila">&times;</button>
+                  </td>
+                </tr>
+              {% endif %}
             </tbody>
           </table>
         </div>
@@ -181,7 +246,9 @@
               <span style="color: var(--texto-suave);">Costo de flete / despacho:</span>
               <div style="display: flex; align-items: center; gap: 4px;">
                 <span>$</span>
-                <input type="number" step="1" name="costo_flete" id="id_costo_flete" value="0" oninput="calcularTotales()" style="width: 90px; padding: 4px 6px; border: 1px solid #d4c2b2; border-radius: 4px; text-align: right; font-size: 0.88rem;">
+                <input type="number" step="1" name="costo_flete" id="id_costo_flete"
+                       value="{% if orden %}{{ orden.costo_flete|floatformat:0 }}{% else %}0{% endif %}"
+                       oninput="calcularTotales()" style="width: 90px; padding: 4px 6px; border: 1px solid #d4c2b2; border-radius: 4px; text-align: right; font-size: 0.88rem;">
               </div>
             </div>
 
@@ -201,7 +268,7 @@
         <label for="id_observaciones" style="display: block; font-weight: 700; font-size: 0.88rem; color: var(--cafe-oscuro); margin-bottom: 6px;">
           Instrucciones especiales o requisitos de despacho (Opcional)
         </label>
-        <textarea name="observaciones" id="id_observaciones" rows="3" placeholder="Ej: Entregar por portón lateral de carga antes de las 11:00 hrs. Presentar guía de despacho firmada." style="width: 100%; padding: 10px 12px; border: 1px solid #cca993; border-radius: 6px; font-size: 0.95rem;"></textarea>
+        <textarea name="observaciones" id="id_observaciones" rows="3" placeholder="Ej: Entregar por portón lateral de carga antes de las 11:00 hrs. Presentar guía de despacho firmada." autocomplete="off" style="width: 100%; padding: 10px 12px; border: 1px solid #cca993; border-radius: 6px; font-size: 0.95rem;">{{ orden.observaciones|default:'' }}</textarea>
       </div>
 
       <!-- BOTONES DE ACCIÓN -->
@@ -210,7 +277,7 @@
           Cancelar
         </a>
         <button type="submit" class="crud-btn-primario" style="padding: 12px 24px; font-size: 1rem; font-weight: 700; border-radius: 8px; cursor: pointer; box-shadow: 0 4px 12px rgba(74, 46, 24, 0.2);">
-          📄 Emitir Orden de Compra (PDF)
+          {% if modo_edicion %}💾 Guardar Cambios en la Orden{% else %}📄 Emitir Orden de Compra (PDF){% endif %}
         </button>
       </div>
 
@@ -219,10 +286,7 @@
   </section>
 
 </div>
-
 {% endblock %}
-
-<!-- SCRIPT DE CÁLCULO EN VIVO Y COTIZACIONES -->
 
 {% block scripts %}
   <script src="{% static 'js/orden_compra_crear.js' %}"></script>

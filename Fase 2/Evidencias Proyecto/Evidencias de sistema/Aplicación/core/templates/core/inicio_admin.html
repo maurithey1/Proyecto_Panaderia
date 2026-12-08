@@ -44,7 +44,7 @@
 
       <div class="admin-stock-grid">
         {% for producto in productos_stock %}
-          <article class="admin-card-stock {% if producto.stock <= producto.stock_critico %}admin-card-stock--critico{% endif %}" title="{{ producto.nombre }} — Stock: {{ producto.stock }} (Crítico: ≤ {{ producto.stock_critico }})">
+          <article class="admin-card-stock {% if producto.stock <= producto.stock_critico %}admin-card-stock--critico{% endif %}" title="{{ producto.nombre }} — Stock: {{ producto.stock|floatformat:"-2" }} (Crítico: ≤ {{ producto.stock_critico|floatformat:"-2" }})">
             <div class="admin-card-stock__img">
               {% if producto.imagen_url %}
                 <img src="{{ producto.imagen_url }}" alt="{{ producto.nombre }}" loading="lazy">
@@ -54,7 +54,7 @@
             </div>
             <h3 class="admin-card-stock__nombre">{{ producto.nombre }}</h3>
             <p class="admin-card-stock__unidades">
-              Stock: <strong>{{ producto.stock }} {{ producto.unidad_medida }}</strong>
+              Stock: <strong>{{ producto.stock|floatformat:"-2" }} {{ producto.unidad_medida }}</strong>
             </p>
           </article>
         {% empty %}
@@ -75,25 +75,42 @@
     </div>
 
     <div class="admin-proveedores-grid">
-      {% regroup tarifas_proveedores by proveedor as lista_proveedores %}
-
-      {% for item in lista_proveedores %}
+      {% for prov in proveedores_insumos %}
         <div class="admin-col-proveedor">
-          <h3 class="admin-col-proveedor__nombre">{{ item.grouper.nombre_proveedor }}</h3>
-          <div class="admin-col-proveedor__items">
-            {% for tarifa in item.list %}
+          <h3 class="admin-col-proveedor__nombre">{{ prov.nombre_proveedor }}</h3>
+          <div class="admin-col-proveedor__items" style="display: flex; flex-direction: column; align-items: center; gap: 0.65rem;">
+            {% for insumo in prov.insumos_asociados %}
               <article class="admin-card-materia">
                 <div class="admin-card-materia__img">
                   <svg class="icono" aria-hidden="true"><use href="#i-pan"/></svg>
                 </div>
-                <p class="admin-card-materia__nombre">{{ tarifa.insumo.nombre }}</p>
-                <p class="admin-card-materia__precio">${{ tarifa.precio_ofrecido|floatformat:0 }}</p>
+                <p class="admin-card-materia__nombre">{{ insumo.nombre }}</p>
+                <p class="admin-card-materia__precio">${{ insumo.precio_saco|floatformat:0 }}</p>
+
+                {% if insumo.mejor_oferta %}
+                  <a href="{% url 'comparar_cotizaciones' %}?insumo={{ insumo.pk }}"
+                     title="Ver comparación de precios en el estudio de mercado"
+                     style="display: inline-block; margin-top: 0.35rem; padding: 0.2rem 0.5rem; border-radius: 999px; background-color: #e6f4ea; color: #1e6b38; font-size: 0.72rem; font-weight: 600; text-decoration: none;">
+                    ↓ ${{ insumo.mejor_oferta.precio_ofrecido|floatformat:0 }} ({{ insumo.mejor_oferta.proveedor.nombre_proveedor }})
+                  </a>
+                {% elif insumo.total_cotizaciones > 0 %}
+                  <a href="{% url 'comparar_cotizaciones' %}?insumo={{ insumo.pk }}"
+                     style="display: inline-block; margin-top: 0.35rem; font-size: 0.72rem; color: #8c7365; text-decoration: underline;">
+                    {{ insumo.total_cotizaciones }} cotización(es)
+                  </a>
+                {% endif %}
               </article>
+            {% empty %}
+              <div class="admin-card-materia" style="border: 1px dashed #d6c7b2; background-color: #faf6f0; justify-content: center; min-height: 92px; padding: 0.75rem;">
+                <p class="admin-card-materia__nombre" style="color: #8c7365; font-weight: 500; margin: 0;">
+                  No hay materias primas asociadas a este proveedor.
+                </p>
+              </div>
             {% endfor %}
           </div>
         </div>
       {% empty %}
-        <p class="admin-vacio">No hay registros de precios de materias primas.</p>
+        <p class="admin-vacio">No hay proveedores activos registrados.</p>
       {% endfor %}
     </div>
   </section>

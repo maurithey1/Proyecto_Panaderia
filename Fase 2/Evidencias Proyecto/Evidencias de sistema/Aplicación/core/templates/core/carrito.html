@@ -13,7 +13,7 @@
   <div class="contenedor compra">
     <header class="pagina__cabecera">
       <h1 id="carrito-titulo">Tu carrito</h1>
-      <p>Revisa tus panes antes de confirmar la compra de demostración.</p>
+      <p>Revisa tu carrito antes de continuar al pago con Webpay.</p>
     </header>
 
     {% if items %}
@@ -33,8 +33,10 @@
               <tr data-producto-fila="{{ item.producto.pk }}">
                 <th scope="row">
                   {{ item.producto.nombre }}
-                  {% if item.cantidad > item.producto.stock %}
-                    <span class="compra__aviso">Stock disponible: {{ item.producto.stock }}</span>
+                  {% if item.producto.stock <= 0 %}
+                    <span class="compra__aviso">Producto agotado (sin stock disponible)</span>
+                  {% elif item.cantidad > item.producto.stock %}
+                    <span class="compra__aviso">Stock disponible: {{ item.producto.stock|floatformat:"-2" }}</span>
                   {% endif %}
                 </th>
                 <td class="item-cantidad">{{ item.cantidad }} {% if item.producto.unidad_medida == "kg" %}kg{% else %}unid.{% endif %}</td>
@@ -164,10 +166,6 @@
             <span><strong>Webpay Plus</strong> (Débito, Crédito, Prepago via Transbank)</span>
           </label>
           
-          <label class="compra__opcion-pago">
-            <input type="radio" name="metodo_pago" value="SIMULADO">
-            <span><strong>Simulación rápida</strong> (Demostración sin cobro real)</span>
-          </label>
         </fieldset>
 
         {# Retiro en tienda: dirección del local y horario (static/js/retiro_agenda.js) #}
@@ -211,7 +209,7 @@
           <p class="compra__ayuda">
             Despachamos solo dentro de la zona marcada en el mapa, en {{ tienda.despacho_zona }}.
             Fuera de ella puedes <a href="{% url 'local' %}#local-despacho">retirar en la tienda</a> ({{ tienda.direccion }}).
-            El despacho de esta demostración no calcula costos adicionales.
+            El despacho dentro de la zona no tiene costos adicionales.
           </p>
           <noscript><p class="compra__aviso">Para pedir despacho a domicilio necesitas activar JavaScript. Si no, elige retiro en tienda.</p></noscript>
         </div>
@@ -262,11 +260,27 @@
         </div>
 
         <p class="compra__aviso-legal">
-          Esta compra es una demostración: no se realizará ningún cobro ni se emitirá una boleta tributaria.
+          Serás redirigido de forma segura a Webpay Plus (Transbank) para completar tu pago.
         </p>
+        <div id="carrito-aviso-stock"{% if carrito_tiene_stock %} hidden{% endif %}>
+          {% if productos_agotados %}
+            <p class="compra__aviso compra__aviso--bloqueo" role="alert">
+              No puedes continuar al pago porque se agotó el stock de:
+              <strong>{{ productos_agotados|join:", " }}</strong>.
+              Quítalo de tu carrito para continuar.
+            </p>
+          {% endif %}
+          {% if productos_stock_parcial %}
+            <p class="compra__aviso compra__aviso--bloqueo" role="alert">
+              No hay suficiente stock para:
+              <strong>{{ productos_stock_parcial|join:", " }}</strong>.
+              Disminuye la cantidad en tu carrito para continuar.
+            </p>
+          {% endif %}
+        </div>
         {# Explica por qué el botón está bloqueado cuando la dirección no sirve para despachar (static/js/zona_despacho.js) #}
         <p class="zona__aviso-envio" id="zona-aviso-envio" hidden></p>
-        <button class="boton boton--primario" type="submit"{% if not carrito_tiene_stock or sin_horas_por_productos %} disabled data-bloqueo-servidor="1"{% endif %}>Pagar con Webpay / Confirmar Pedido</button>
+        <button class="boton boton--primario" type="submit"{% if not carrito_tiene_stock or sin_horas_por_productos %} disabled data-bloqueo-servidor="1"{% endif %}>Pagar con Webpay</button>
       </form>
     {% else %}
       <p class="vacio">Tu carrito está vacío. <a href="{% url 'pedir' %}">Ver productos</a></p>

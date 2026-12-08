@@ -65,12 +65,15 @@ document.addEventListener('DOMContentLoaded', function() {
 function abrirModalAgregarInsumo() {
   const modal = document.getElementById('modalAgregarInsumo');
   if (modal) {
+    const form = document.getElementById('formAgregarInsumo');
+    if (form) form.reset();
+
     const selectEnvase = document.getElementById('insumoTipoEnvase');
     if (selectEnvase) selectEnvase.value = '';
     actualizarEstadoBtnEliminarEnvase('insumoTipoEnvase', 'btnEliminarTipoEnvase');
 
     modal.style.display = 'flex';
-    actualizarResumenInsumo(document.getElementById('formAgregarInsumo'));
+    actualizarResumenInsumo(form);
   }
 }
 
@@ -114,7 +117,7 @@ function abrirModalEditarInsumo(pk, codigo, nombre, unidad, contenido, tipoEnvas
   if (document.getElementById('edit_insumo_nombre')) document.getElementById('edit_insumo_nombre').value = nombre || '';
   if (document.getElementById('edit_insumo_envase')) document.getElementById('edit_insumo_envase').value = `${tipoEnvase || 'envase'} de ${formatearCantidad(contenido)} ${unidad}`;
   if (document.getElementById('edit_insumo_precio_saco')) document.getElementById('edit_insumo_precio_saco').value = formatearPrecio(String(precioSaco || ''));
-  if (document.getElementById('edit_insumo_tipo')) document.getElementById('edit_insumo_tipo').value = tipoInsumo || 'otro';
+  if (document.getElementById('edit_insumo_tipo')) document.getElementById('edit_insumo_tipo').value = tipoInsumo || 'OTRO';
   if (document.getElementById('edit_insumo_stock_minimo')) {
     document.getElementById('edit_insumo_stock_minimo').value = stockMinimo ?? 5;
   }
@@ -180,6 +183,7 @@ function actualizarResumenInsumo(form) {
   const inputPrecio = form.querySelector('[data-insumo-precio]');
   const precioUnidad = form.querySelector('[data-insumo-precio-unidad]');
   const resumen = form.querySelector('[data-insumo-resumen]');
+  const boxTotalValor = form.querySelector('#insumo_stock_total_valor');
 
   const unidad = campoUnidad.value;
   const enteras = unidad === 'un.';
@@ -189,6 +193,18 @@ function actualizarResumenInsumo(form) {
     inputContenido.min = enteras ? '1' : '0.01';
   }
 
+  // Sincroniza step y elimina decimales en stock_minimo si la unidad es "un."
+  const inputStockMin = form.querySelector('[data-insumo-stock-minimo]');
+  if (inputStockMin) {
+    inputStockMin.step = enteras ? '1' : '0.01';
+    if (enteras && inputStockMin.value !== '') {
+      const valStock = parseFloat(inputStockMin.value);
+      if (!Number.isNaN(valStock)) {
+        inputStockMin.value = String(Math.trunc(valStock));
+      }
+    }
+  }
+
   const contenido = parseFloat(inputContenido.value);
   const precio = parseInt((inputPrecio ? inputPrecio.value : '').replace(/\D/g, ''), 10);
   if (precioUnidad) {
@@ -196,21 +212,31 @@ function actualizarResumenInsumo(form) {
       ? `${formatearPesos(Math.round(precio / contenido * 100) / 100)} por ${unidad}`
       : '';
   }
-  if (!resumen) return;
+
   if (!(contenido > 0)) {
-    resumen.textContent = '';
+    if (boxTotalValor) boxTotalValor.textContent = `0 ${unidad}`;
+    if (resumen) resumen.textContent = '';
     return;
   }
 
   const tipo = (inputTipo && inputTipo.value.trim()) || 'envase';
   const envase = `${tipo} de ${formatearCantidad(contenido)} ${unidad}`;
+  const cuantos = parseInt(inputCuantos ? inputCuantos.value : '1', 10) || 0;
+  const totalCalculado = cuantos > 0 ? cuantos * contenido : 0;
+
+  if (boxTotalValor) {
+    boxTotalValor.textContent = `${formatearCantidad(totalCalculado)} ${unidad}`;
+  }
+
+  if (!resumen) return;
   if (form.dataset.insumoModo === 'envase') {
-    const cuantos = parseInt(inputCuantos ? inputCuantos.value : '1', 10) || 0;
     resumen.textContent = cuantos > 0
-      ? `Se suman ${cuantos} × ${envase} = ${formatearCantidad(cuantos * contenido)} ${unidad}.`.replace(/\.\.$/, '.')
+      ? `Se suman ${cuantos} × ${envase} = ${formatearCantidad(totalCalculado)} ${unidad}.`.replace(/\.\.$/, '.')
       : '';
   } else {
-    resumen.textContent = `El insumo queda con 1 ${envase} en stock. Cuando lleguen más, usa "+ Envase" en la tabla.`;
+    resumen.textContent = cuantos > 0
+      ? `El insumo queda con ${cuantos} × ${envase} (${formatearCantidad(totalCalculado)} ${unidad} en total). Cuando lleguen más, usa "+ Envase" en la tabla.`
+      : '';
   }
 }
 
@@ -321,6 +347,37 @@ async function eliminarTipoEnvaseSeleccionado(selectId) {
 // 3. MODALES DE PRODUCTOS
 // ==========================================
 
+const EXTENSIONES_IMAGEN_PRODUCTO = ['.png', '.jpg', '.jpeg', '.webp'];
+const MIMES_IMAGEN_PRODUCTO = ['image/png', 'image/jpeg', 'image/webp'];
+const MAX_TAMANO_IMAGEN_PRODUCTO = 5 * 1024 * 1024; // 5 MB
+
+function validarArchivoImagenProducto(archivo) {
+  if (!archivo) return null;
+  const nombre = (archivo.name || '').toLowerCase();
+  const punto = nombre.lastIndexOf('.');
+  const extension = punto >= 0 ? nombre.slice(punto) : '';
+  const tipo = (archivo.type || '').toLowerCase();
+
+  if (!EXTENSIONES_IMAGEN_PRODUCTO.includes(extension) || (tipo && !MIMES_IMAGEN_PRODUCTO.includes(tipo))) {
+    return 'Formato de imagen no permitido. Usa archivos PNG, JPG, JPEG o WEBP.';
+  }
+  if (archivo.size > MAX_TAMANO_IMAGEN_PRODUCTO) {
+    return 'La imagen supera el tamaño máximo permitido de 5 MB.';
+  }
+  return null;
+}
+
+function _mostrarErrorImagenProducto(errorElementId, mensaje) {
+  const el = document.getElementById(errorElementId);
+  if (el) {
+    el.textContent = mensaje || '';
+    el.style.display = mensaje ? 'block' : 'none';
+  }
+  if (mensaje && typeof mostrarToast === 'function') {
+    mostrarToast(mensaje, 'error');
+  }
+}
+
 function _actualizarVistaPreviaImagenEditar(url, nombreArchivo = '') {
   const wrap = document.getElementById('edit_prod_imagen_preview_wrap');
   const img = document.getElementById('edit_prod_imagen_preview');
@@ -347,6 +404,7 @@ function quitarImagenEditarProducto() {
   const inputFile = document.getElementById('edit_prod_imagen_archivo');
   if (inputUrl) inputUrl.value = '';
   if (inputFile) inputFile.value = '';
+  _mostrarErrorImagenProducto('edit_prod_imagen_error', '');
   _actualizarVistaPreviaImagenEditar('');
 }
 
@@ -356,6 +414,7 @@ function abrirModalAgregarProducto() {
     // Limpia todo el formulario (incluyendo el archivo seleccionado) antes de abrir
     const form = modal.querySelector('form');
     if (form) form.reset();
+    _mostrarErrorImagenProducto('prod_imagen_error', '');
 
     // Sincroniza el estado del botón eliminar categoría (deshabilitado porque está vacío)
     actualizarEstadoBtnEliminarCat('prod_categoria', 'btnEliminarCatProd');
@@ -372,6 +431,7 @@ function cerrarModalAgregarProducto() {
   if (modal) {
     const inputArchivo = modal.querySelector('input[type="file"]');
     if (inputArchivo) inputArchivo.value = '';
+    _mostrarErrorImagenProducto('prod_imagen_error', '');
     modal.style.display = 'none';
   }
 }
@@ -402,8 +462,8 @@ function abrirModalEditarProductoBtn(btn) {
   if (document.getElementById('edit_prod_stock')) document.getElementById('edit_prod_stock').value = stock || 0;
   const accionStock = document.getElementById('edit_prod_stock_accion');
   if (accionStock) {
-    const esHorno = btn.dataset.esHorno === 'true';
-    accionStock.textContent = esHorno ? '+ Horneada' : '+ Stock';
+    const esHorneado = btn.dataset.esHorneado === 'true';
+    accionStock.textContent = esHorneado ? '+ Horneada' : '+ Stock';
   }
   if (document.getElementById('edit_prod_stock_critico')) document.getElementById('edit_prod_stock_critico').value = stockCritico || 10;
   if (document.getElementById('edit_prod_unidad')) document.getElementById('edit_prod_unidad').value = unidad || 'unid';
@@ -428,6 +488,7 @@ function abrirModalEditarProductoBtn(btn) {
     // Limpia cualquier archivo residual que haya quedado seleccionado antes
     const inputArchivo = modal.querySelector('input[type="file"]');
     if (inputArchivo) inputArchivo.value = '';
+    _mostrarErrorImagenProducto('edit_prod_imagen_error', '');
 
     _actualizarVistaPreviaImagenEditar(imagenUrl || '');
 
@@ -440,17 +501,40 @@ function cerrarModalEditarProducto() {
   if (modal) {
     const inputArchivo = modal.querySelector('input[type="file"]');
     if (inputArchivo) inputArchivo.value = '';
+    _mostrarErrorImagenProducto('edit_prod_imagen_error', '');
     modal.style.display = 'none';
   }
 }
 
 document.addEventListener('DOMContentLoaded', function () {
+  const inputFileCreate = document.getElementById('prod_imagen_archivo');
   const inputFileEdit = document.getElementById('edit_prod_imagen_archivo');
   const inputUrlEdit = document.getElementById('edit_prod_imagen');
+
+  if (inputFileCreate) {
+    inputFileCreate.addEventListener('change', function () {
+      const archivo = inputFileCreate.files && inputFileCreate.files[0];
+      const error = validarArchivoImagenProducto(archivo);
+      if (error) {
+        inputFileCreate.value = '';
+        _mostrarErrorImagenProducto('prod_imagen_error', error);
+        return;
+      }
+      _mostrarErrorImagenProducto('prod_imagen_error', '');
+    });
+  }
 
   if (inputFileEdit) {
     inputFileEdit.addEventListener('change', function () {
       const archivo = inputFileEdit.files && inputFileEdit.files[0];
+      const error = validarArchivoImagenProducto(archivo);
+      if (error) {
+        inputFileEdit.value = '';
+        _mostrarErrorImagenProducto('edit_prod_imagen_error', error);
+        _actualizarVistaPreviaImagenEditar(inputUrlEdit ? inputUrlEdit.value : '');
+        return;
+      }
+      _mostrarErrorImagenProducto('edit_prod_imagen_error', '');
       if (!archivo) {
         _actualizarVistaPreviaImagenEditar(inputUrlEdit ? inputUrlEdit.value : '');
         return;
@@ -474,7 +558,10 @@ document.addEventListener('DOMContentLoaded', function () {
 
 function abrirModalRegistrarProduccion(pk, nombre, esHorno = true) {
   const form = document.getElementById('formRegistrarProduccion');
-  if (form) form.action = `/panel-admin/productos/produccion/${pk}/`;
+  if (form) {
+    form.reset();
+    form.action = `/panel-admin/productos/produccion/${pk}/`;
+  }
 
   const txt = document.getElementById('produccion_producto_nombre');
   if (txt) txt.textContent = `Producto: ${nombre}`;
@@ -578,6 +665,8 @@ function abrirModalAgregarCategoria() {
   if (modal) {
     const form = modal.querySelector('form');
     if (form) form.reset();
+    const chkHorno = document.getElementById('cat_es_horno');
+    if (chkHorno) chkHorno.checked = true;
     modal.style.display = 'flex';
   }
 }
@@ -688,17 +777,17 @@ document.addEventListener('DOMContentLoaded', function () {
   const accionStock = document.getElementById('edit_prod_stock_accion');
   if (!selectEditCat || !accionStock) return;
 
-  const categoriasHorno = ['salados', 'pastelería', 'pasteleria', 'panadería', 'panaderia', 'empanadas', 'dulces'];
   selectEditCat.addEventListener('change', function () {
-    const textoCat = (selectEditCat.options[selectEditCat.selectedIndex]?.text || '').trim().toLowerCase();
-    accionStock.textContent = categoriasHorno.includes(textoCat) ? '+ Horneada' : '+ Stock';
+    const opcionSeleccionada = selectEditCat.options[selectEditCat.selectedIndex];
+    const esHorneado = opcionSeleccionada?.dataset.esHorneado === 'true';
+    accionStock.textContent = esHorneado ? '+ Horneada' : '+ Stock';
   });
 });
 
 // ==========================================
 // GUARDADO RÁPIDO POR AJAX DESDE MODAL PADRE
 // ==========================================
-function _agregarOpcionYSeleccionar(selectIds, valor, texto) {
+function _agregarOpcionYSeleccionar(selectIds, valor, texto, esHorneado = null) {
   selectIds.forEach(id => {
     const select = document.getElementById(id);
     if (!select) return;
@@ -709,9 +798,13 @@ function _agregarOpcionYSeleccionar(selectIds, valor, texto) {
       opcion = new Option(texto, valor);
       select.add(opcion);
     }
+    if (esHorneado !== null) {
+      opcion.dataset.esHorneado = esHorneado ? 'true' : 'false';
+    }
     // Solo la selecciona en el modal padre que estaba activo
     if (modalPadreTemporal && modalPadreTemporal.contains(select)) {
       select.value = valor;
+      select.dispatchEvent(new Event('change'));
     }
   });
   actualizarEstadoBtnEliminarCat('prod_categoria', 'btnEliminarCatProd');
@@ -738,7 +831,12 @@ document.addEventListener('DOMContentLoaded', function () {
         const data = await resp.json();
 
         if (resp.ok && data.ok) {
-          _agregarOpcionYSeleccionar(['prod_categoria', 'edit_prod_categoria'], data.id, data.nombre);
+          _agregarOpcionYSeleccionar(
+            ['prod_categoria', 'edit_prod_categoria'],
+            data.id,
+            data.nombre,
+            Boolean(data.es_horno)
+          );
           cerrarModalAgregarCategoria();
           if (typeof mostrarToast === 'function') {
             const msg = data.creada === false
@@ -783,6 +881,7 @@ document.addEventListener('DOMContentLoaded', function () {
           _agregarOpcionYSeleccionar(['insumo_proveedor', 'edit_insumo_proveedor'], data.id, data.nombre);
           _insertarProveedorEnTabla(data);
           cerrarModalAgregarProveedor();
+          formProveedor.reset();
           if (typeof mostrarToast === 'function') {
             mostrarToast(`Proveedor "${data.nombre}" registrado y seleccionado.`, 'success');
           }
@@ -905,7 +1004,7 @@ function _insertarProveedorEnTabla(data) {
       ${data.direccion ? `<small style="display: block; color: var(--texto-suave); font-weight: normal; margin-top: 2px;">${_escapeHtml(data.direccion)}</small>` : ''}
     </td>
     <td class="crud-col-centro">
-      <span class="crud-badge-cat">${_escapeHtml(data.tipo_proveedor || 'General / Varios')}</span>
+      <span class="crud-badge-cat">${_escapeHtml(data.tipo_proveedor_display || 'General / Varios')}</span>
     </td>
     <td class="crud-col-centro">${_escapeHtml(emailTabla)}</td>
     <td class="crud-col-centro">${_escapeHtml(telTabla)}</td>
@@ -918,7 +1017,7 @@ function _insertarProveedorEnTabla(data) {
               data-pk="${_escapeHtml(data.id)}"
               data-rut="${_escapeHtml(rutLimpio)}"
               data-nombre="${_escapeHtml(data.nombre)}"
-              data-tipo="${_escapeHtml(data.tipo_proveedor || 'general')}"
+              data-tipo="${_escapeHtml(data.tipo_proveedor || 'OTRO')}"
               data-email="${_escapeHtml(emailLimpio)}"
               data-telefono="${_escapeHtml(telLimpio)}"
               data-direccion="${_escapeHtml(data.direccion || '')}"
@@ -975,7 +1074,7 @@ function abrirModalEditarProveedor(pk, rut, nombre, tipo, email, telefono, direc
 
   if (inputRut) inputRut.value = formatearRut(rut || '');
   if (inputNombre) inputNombre.value = nombre || '';
-  if (inputTipo) inputTipo.value = tipo || 'general';
+  if (inputTipo) inputTipo.value = tipo || 'OTRO';
   if (inputEmail) inputEmail.value = email || '';
   if (inputTelefono) inputTelefono.value = telefono ? formatearTelefono(telefono) : '';
   if (inputDir) inputDir.value = direccion || '';
@@ -1342,7 +1441,7 @@ document.addEventListener('DOMContentLoaded', function () {
 
 document.addEventListener('keydown', function (e) {
   const input = e.target;
-  if (!input || !input.matches || !input.matches('[data-insumo-contenido]')) return;
+  if (!input || !input.matches || !input.matches('[data-insumo-contenido], [data-insumo-stock-minimo]')) return;
   const form = input.closest('.insumo-form');
   const unidad = form?.querySelector('[data-insumo-unidad]')?.value;
   if (unidad === 'un.' && ['.', ','].includes(e.key)) {

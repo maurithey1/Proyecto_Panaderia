@@ -134,6 +134,11 @@ class Cajero(models.Model):
 class Categoria(models.Model):
     nombre = models.CharField(max_length=100)
     descripcion = models.TextField(blank=True, null=True)
+    es_horno = models.BooleanField(
+        default=False,
+        verbose_name="Producción de horno / con receta",
+        help_text="Si está activo, sus productos usan '+ Horneada' y 'Receta' en lugar de '+ Stock'."
+    )
 
     class Meta:
         verbose_name = "Categoría"
@@ -286,7 +291,7 @@ class Producto(models.Model):
     nombre = models.CharField(max_length=150)
     descripcion = models.TextField(blank=True, null=True)
     precio = models.DecimalField(max_digits=10, decimal_places=2)
-    stock = models.IntegerField(default=0)
+    stock = models.DecimalField(max_digits=10, decimal_places=2, default=0)
     stock_critico = models.IntegerField(default=10)
     unidad_medida = models.CharField(max_length=10, choices=UNIDADES, default='unid')
     unidades_por_kg = models.CharField(max_length=100, blank=True, null=True)
@@ -837,7 +842,7 @@ class Pedido(models.Model):
 class DetallePedido(models.Model):
     pedido = models.ForeignKey(Pedido, on_delete=models.CASCADE, related_name='detalles')
     producto = models.ForeignKey(Producto, on_delete=models.PROTECT)
-    cantidad = models.IntegerField()
+    cantidad = models.DecimalField(max_digits=10, decimal_places=3)
     precio_unitario = models.DecimalField(max_digits=10, decimal_places=2)
     subtotal = models.DecimalField(max_digits=10, decimal_places=2)
 
@@ -1019,6 +1024,17 @@ class OrdenCompra(models.Model):
         verbose_name = "Orden de Compra"
         verbose_name_plural = "Órdenes de Compra"
         ordering = ['-fecha_emision']
+
+    @property
+    def correo_destino(self):
+        """Retorna el correo efectivo de despacho (el de la orden o, en su defecto, el del proveedor)."""
+        correo_prov = self.proveedor.email if self.proveedor_id else ''
+        return (self.contacto_email or correo_prov or '').strip()
+
+    @property
+    def es_editable(self):
+        """Solo se pueden editar órdenes que aún no han sido recepcionadas en bodega ni canceladas."""
+        return self.estado in ('EMITIDA', 'ENVIADA')
 
     def __str__(self):
         return f"{self.codigo} - {self.proveedor.nombre_proveedor} (${self.total})"

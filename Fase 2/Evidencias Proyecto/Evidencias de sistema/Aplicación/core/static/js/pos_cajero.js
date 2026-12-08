@@ -136,7 +136,27 @@ function getCsrfToken() {
   return cookieValue || '';
 }
 
-function generarControlCantidadHTML(id, cantidad, stock) {
+function redondearPeso(valor) {
+  return Math.round((Number(valor) + Number.EPSILON) * 1000) / 1000;
+}
+
+function formatearCantidadPos(cantidad, unidad) {
+  if (unidad === 'kg') {
+    return redondearPeso(cantidad).toLocaleString('es-CL', {
+      minimumFractionDigits: 0,
+      maximumFractionDigits: 3,
+    });
+  }
+  return String(Math.round(cantidad));
+}
+
+function parsearPesoPos(texto) {
+  const limpio = String(texto ?? '').trim().replace(',', '.');
+  if (!/^\d+(\.\d{1,3})?$/.test(limpio)) return NaN;
+  return redondearPeso(parseFloat(limpio));
+}
+
+function generarControlCantidadHTML(id, cantidad, stock, unidad = 'unid') {
   if (cantidad <= 0) {
     return `
       <button type="button" class="agregar" onclick="agregarUnidadPos(${id})" aria-label="Agregar">
@@ -144,9 +164,12 @@ function generarControlCantidadHTML(id, cantidad, stock) {
       </button>`;
   }
 
+  const esKg = unidad === 'kg';
   const btnDeshabilitadoMas = cantidad >= stock ? 'disabled' : '';
+  const etiquetaCant = esKg ? `${formatearCantidadPos(cantidad, 'kg')} kg` : `${cantidad}`;
 
-  const btnIzquierdo = cantidad === 1 ? `
+  const quitarODisminuir = (!esKg && cantidad === 1) || (esKg && cantidad <= 0.1);
+  const btnIzquierdo = quitarODisminuir ? `
     <button type="button" class="control-cantidad__btn control-cantidad__btn--basura" onclick="quitarDelCarritoPos(${id})" title="Eliminar del ticket">
       <svg class="icono" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
         <polyline points="3 6 5 6 21 6"></polyline>
@@ -162,7 +185,7 @@ function generarControlCantidadHTML(id, cantidad, stock) {
   return `
     <div class="control-cantidad">
       ${btnIzquierdo}
-      <span class="control-cantidad__numero">${cantidad}</span>
+      <span class="control-cantidad__numero">${etiquetaCant}</span>
       <button type="button" class="control-cantidad__btn control-cantidad__btn--mas" onclick="agregarUnidadPos(${id})" title="Aumentar cantidad" ${btnDeshabilitadoMas}>
         <svg class="icono" aria-hidden="true"><use href="#i-mas"/></svg>
       </button>
@@ -175,19 +198,29 @@ function agregarUnidadPos(id) {
 
   const nombre = tarjeta.getAttribute('data-nombre');
   const precio = parseFloat(tarjeta.getAttribute('data-precio'));
-  const stock = parseInt(tarjeta.getAttribute('data-stock'), 10);
+  const stock = parseFloat((tarjeta.getAttribute('data-stock') || '0').replace(',', '.'));
+  const unidad = tarjeta.getAttribute('data-unidad') || 'unid';
+  const paso = unidad === 'kg' ? 0.1 : 1;
 
   const item = carritoPos.find(p => p.id === id);
 
   if (item) {
-    if (item.cantidad < stock) {
-      item.cantidad += 1;
+    const siguiente = unidad === 'kg' ? redondearPeso(item.cantidad + paso) : item.cantidad + 1;
+    if (siguiente <= stock) {
+      item.cantidad = siguiente;
+    } else if (item.cantidad < stock) {
+      item.cantidad = stock;
     } else {
-      notificarPos(`Límite de stock alcanzado (${stock} un.)`, 'warning');
+      notificarPos(`Límite de stock alcanzado (${formatearCantidadPos(stock, unidad)} ${unidad === 'kg' ? 'kg' : 'un.'})`, 'warning');
       return;
     }
   } else {
-    carritoPos.push({ id, nombre, precio, stock, cantidad: 1 });
+    const inicial = unidad === 'kg' ? Math.min(1, stock) : 1;
+    if (inicial <= 0) {
+      notificarPos('Producto sin stock disponible.', 'warning');
+      return;
+    }
+    carritoPos.push({ id, nombre, precio, stock, unidad, cantidad: inicial });
   }
 
   renderizarSincronizado();
@@ -195,15 +228,59 @@ function agregarUnidadPos(id) {
 
 function disminuirUnidadPos(id) {
   const item = carritoPos.find(p => p.id === id);
-  if (item) {
-    if (item.cantidad > 1) {
-      item.cantidad -= 1;
+  if (!item) return;
+
+  if (item.unidad === 'kg') {
+    const siguiente = redondearPeso(item.cantidad - 0.1);
+    if (siguiente > 0) {
+      item.cantidad = siguiente;
     } else {
       quitarDelCarritoPos(id);
       return;
     }
+  } else if (item.cantidad > 1) {
+    item.cantidad -= 1;
+  } else {
+    quitarDelCarritoPos(id);
+    return;
   }
   renderizarSincronizado();
+}
+
+function actualizarPesoManualPos(id, textoValor, confirmar = false) {
+  const item = carritoPos.find(p => p.id === id);
+  if (!item || item.unidad !== 'kg') return;
+
+  const peso = parsearPesoPos(textoValor);
+  if (Number.isNaN(peso) || peso <= 0) {
+    if (confirmar) {
+      notificarPos('Ingresa un peso válido en kg (ej: 0,500).', 'error');
+      renderizarSincronizado();
+    }
+    return;
+  }
+
+  if (peso > item.stock) {
+    item.cantidad = item.stock;
+    if (confirmar) {
+      notificarPos(`Stock máximo disponible: ${formatearCantidadPos(item.stock, 'kg')} kg.`, 'warning');
+      renderizarSincronizado();
+    } else {
+      const filaSubtotal = document.querySelector(`tr[data-pos-item-id="${id}"] .pos-item-subtotal`);
+      if (filaSubtotal) filaSubtotal.textContent = formatoCLP(item.precio * item.cantidad);
+      calcularTotalesPos();
+    }
+    return;
+  }
+
+  item.cantidad = peso;
+  if (confirmar) {
+    renderizarSincronizado();
+  } else {
+    const filaSubtotal = document.querySelector(`tr[data-pos-item-id="${id}"] .pos-item-subtotal`);
+    if (filaSubtotal) filaSubtotal.textContent = formatoCLP(item.precio * item.cantidad);
+    calcularTotalesPos();
+  }
 }
 
 function quitarDelCarritoPos(id) {
@@ -215,13 +292,14 @@ function renderizarSincronizado() {
   const tarjetas = document.querySelectorAll('.cajero-prod-card');
   tarjetas.forEach(tarjeta => {
     const id = parseInt(tarjeta.getAttribute('data-id'), 10);
-    const stock = parseInt(tarjeta.getAttribute('data-stock'), 10);
+    const stock = parseFloat((tarjeta.getAttribute('data-stock') || '0').replace(',', '.'));
+    const unidad = tarjeta.getAttribute('data-unidad') || 'unid';
     const contenedorAcciones = tarjeta.querySelector('.cajero-prod-acciones');
 
     if (contenedorAcciones && stock > 0) {
       const itemInCart = carritoPos.find(p => p.id === id);
       const cant = itemInCart ? itemInCart.cantidad : 0;
-      contenedorAcciones.innerHTML = generarControlCantidadHTML(id, cant, stock);
+      contenedorAcciones.innerHTML = generarControlCantidadHTML(id, cant, stock, unidad);
     }
   });
 
@@ -233,20 +311,36 @@ function renderizarSincronizado() {
       tbody.innerHTML = '';
       carritoPos.forEach(item => {
         const totalItem = item.precio * item.cantidad;
+        const esKg = item.unidad === 'kg';
+        const sufijoUnidad = esKg ? '/kg' : ' c/u';
+        const controlCantidad = esKg
+          ? `<div class="pos-ticket-qty">
+               <button type="button" class="pos-qty-btn" onclick="disminuirUnidadPos(${item.id})" title="-0,1 kg">-</button>
+               <input type="text"
+                      class="pos-qty-input"
+                      inputmode="decimal"
+                      aria-label="Cantidad en kilogramos"
+                      value="${formatearCantidadPos(item.cantidad, 'kg')}"
+                      oninput="actualizarPesoManualPos(${item.id}, this.value, false)"
+                      onchange="actualizarPesoManualPos(${item.id}, this.value, true)">
+               <span class="pos-qty-unit">kg</span>
+               <button type="button" class="pos-qty-btn" onclick="agregarUnidadPos(${item.id})" title="+0,1 kg" ${item.cantidad >= item.stock ? 'disabled' : ''}>+</button>
+             </div>`
+          : `<div class="pos-ticket-qty">
+               <button type="button" class="pos-qty-btn" onclick="disminuirUnidadPos(${item.id})">-</button>
+               <span class="pos-qty-num">${item.cantidad}</span>
+               <button type="button" class="pos-qty-btn" onclick="agregarUnidadPos(${item.id})" ${item.cantidad >= item.stock ? 'disabled' : ''}>+</button>
+             </div>`;
+
         const tr = document.createElement('tr');
+        tr.setAttribute('data-pos-item-id', String(item.id));
         tr.innerHTML = `
           <td class="pos-item-info">
             <strong></strong>
-            <small>${formatoCLP(item.precio)} c/u</small>
+            <small>${formatoCLP(item.precio)}${sufijoUnidad}</small>
           </td>
-          <td>
-            <div class="pos-ticket-qty">
-              <button type="button" class="pos-qty-btn" onclick="disminuirUnidadPos(${item.id})">-</button>
-              <span class="pos-qty-num">${item.cantidad}</span>
-              <button type="button" class="pos-qty-btn" onclick="agregarUnidadPos(${item.id})" ${item.cantidad >= item.stock ? 'disabled' : ''}>+</button>
-            </div>
-          </td>
-          <td class="text-right"><strong>${formatoCLP(totalItem)}</strong></td>
+          <td>${controlCantidad}</td>
+          <td class="text-right"><strong class="pos-item-subtotal">${formatoCLP(totalItem)}</strong></td>
           <td class="text-center">
             <button type="button" class="cajero-btn-remove" onclick="quitarDelCarritoPos(${item.id})" title="Eliminar">&times;</button>
           </td>
@@ -342,6 +436,43 @@ function calcularTotalesPos() {
     }
   }
   return totalGral;
+}
+
+function mostrarModalComprobantePos(data) {
+  const modal = document.getElementById('modalComprobantePos');
+  if (!modal) return;
+
+  const urlPdfInline = data.url_pdf || `/comprobante/${data.pedido_id}/pdf/`;
+  const urlPdfDescarga = `${urlPdfInline}?descargar=1`;
+
+  document.getElementById('modalCompNumero').textContent = data.pedido_id;
+  document.getElementById('modalCompMetodo').textContent = data.metodo === 'tarjeta' ? 'Tarjeta (POS)' : 'Efectivo';
+  document.getElementById('modalCompTotal').textContent = data.total_clp || '$0';
+
+  const filaVuelto = document.getElementById('modalCompFilaVuelto');
+  if (filaVuelto) {
+    if (data.metodo === 'efectivo') {
+      filaVuelto.style.display = 'flex';
+      document.getElementById('modalCompVuelto').textContent = data.vuelto_clp || '$0';
+    } else {
+      filaVuelto.style.display = 'none';
+    }
+  }
+
+  const btnAbrir = document.getElementById('btnAbrirPdfPos');
+  const btnDescargar = document.getElementById('btnDescargarPdfPos');
+  if (btnAbrir) btnAbrir.href = urlPdfInline;
+  if (btnDescargar) {
+    btnDescargar.href = urlPdfDescarga;
+    btnDescargar.setAttribute('download', `comprobante_pedido_${data.pedido_id}.pdf`);
+  }
+
+  modal.style.display = 'flex';
+}
+
+function cerrarModalComprobantePos() {
+  const modal = document.getElementById('modalComprobantePos');
+  if (modal) modal.style.display = 'none';
 }
 
 document.addEventListener('DOMContentLoaded', function () {
@@ -549,12 +680,13 @@ document.addEventListener('DOMContentLoaded', function () {
         carritoPos.forEach(item => {
           const card = document.querySelector(`.cajero-prod-card[data-id="${item.id}"]`);
           if (card) {
-            const nuevoStock = Math.max(0, parseInt(card.getAttribute('data-stock'), 10) - item.cantidad);
-            card.setAttribute('data-stock', nuevoStock);
+            const stockActual = parseFloat((card.getAttribute('data-stock') || '0').replace(',', '.'));
+            const nuevoStock = Math.max(0, redondearPeso(stockActual - item.cantidad));
+            card.setAttribute('data-stock', String(nuevoStock));
             const badge = card.querySelector('.cajero-badge-stock');
             if (badge) {
               if (nuevoStock > 0) {
-                badge.textContent = `Stock: ${nuevoStock}`;
+                badge.textContent = `Stock: ${formatearCantidadPos(nuevoStock, item.unidad)}`;
               } else {
                 badge.textContent = 'Agotado';
                 badge.className = 'cajero-badge-stock sin-stock';
@@ -581,6 +713,7 @@ document.addEventListener('DOMContentLoaded', function () {
         if (inputPagaCon) inputPagaCon.value = '';
         renderizarSincronizado();
         btnFinalizar.disabled = false;
+        mostrarModalComprobantePos(data); // <-- Abre el modal tras limpiar el carrito
 
       } catch (err) {
         console.error('Error finalizando venta:', err);
@@ -589,4 +722,13 @@ document.addEventListener('DOMContentLoaded', function () {
       }
     });
   }
+  // Controles de cierre del modal de comprobante (post-venta)
+  document.getElementById('btnNuevaVentaPos')?.addEventListener('click', cerrarModalComprobantePos);
+  document.getElementById('btnCerrarModalCompX')?.addEventListener('click', cerrarModalComprobantePos);
+  document.getElementById('modalComprobantePos')?.addEventListener('click', (e) => {
+    if (e.target.id === 'modalComprobantePos') cerrarModalComprobantePos();
+  });
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape') cerrarModalComprobantePos();
+  });
 });

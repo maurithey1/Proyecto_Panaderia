@@ -1,3 +1,4 @@
+from decimal import Decimal
 from django.db.models import F
 from django.utils import timezone
 from django.contrib import messages
@@ -8,16 +9,27 @@ from .recetas import detalle_costo
 MARGEN_MINIMO_DESEADO = 30.0
 
 
+def _fmt_stock(valor):
+    """Formatea cantidades eliminando decimales innecesarios: 0.00 -> '0', 1.00 -> '1', 2.50 -> '2,5'."""
+    numero = Decimal(str(valor if valor is not None else 0))
+    if numero == 0:
+        return '0'
+    texto = format(numero.normalize(), 'f')
+    if '.' in texto:
+        texto = texto.rstrip('0').rstrip('.')
+    return texto.replace('.', ',')
+
+
 def verificar_y_generar_alertas_stock(request=None):
     """
     Revisa todo el inventario (Insumos y Productos) y evalúa márgenes de rentabilidad
-    según recetas para generar o limpiar alertas automáticamente.
+    según recetas para generar, actualizar o limpiar alertas automáticamente.
     Si recibe un 'request', también emite notificaciones tipo 'toast/messages' en tiempo real.
     """
     ahora = timezone.now()
 
     # ------------------------------------------------------------------
-    # 1. MATERIAS PRIMAS / INSUMOS (Stock Crítico)
+    # 1. MATERIAS PRIMAS / INSUMOS (Sin Stock y Stock Crítico)
     # ------------------------------------------------------------------
     insumos_criticos = Insumo.objects.filter(stock_actual__lte=F('stock_minimo'))
     ids_insumos_criticos = list(insumos_criticos.values_list('id', flat=True))
@@ -28,27 +40,48 @@ def verificar_y_generar_alertas_stock(request=None):
     ).delete()
 
     for insumo in insumos_criticos:
-        existe_alerta = Notificacion.objects.filter(insumo=insumo, tipo='INSUMO').exists()
-        if not existe_alerta:
+        stock_fmt = _fmt_stock(insumo.stock_actual)
+        min_fmt = _fmt_stock(insumo.stock_minimo)
+        sin_stock = insumo.stock_actual <= 0
+
+        if sin_stock:
+            titulo = f"Insumo Sin Stock: {insumo.nombre}"
+            mensaje = (
+                f"El insumo {insumo.nombre} ({insumo.codigo}) se quedó sin existencias "
+                f"(0 {insumo.unidad}; mínimo configurado: {min_fmt})."
+            )
+            toast_msg = f"Insumo Sin Stock: {insumo.nombre} ({insumo.codigo}) llegó a 0 {insumo.unidad}."
+        else:
+            titulo = f"Stock Crítico: {insumo.nombre}"
+            mensaje = (
+                f"El insumo {insumo.nombre} ({insumo.codigo}) ha bajado a "
+                f"{stock_fmt} {insumo.unidad} (mínimo configurado: {min_fmt})."
+            )
+            toast_msg = f"Alerta de Inventario: {insumo.nombre} en nivel crítico ({stock_fmt} {insumo.unidad})."
+
+        alerta_actual = Notificacion.objects.filter(insumo=insumo, tipo='INSUMO').first()
+        if not alerta_actual:
             Notificacion.objects.create(
                 tipo='INSUMO',
-                titulo=f"Stock Crítico: {insumo.nombre}",
-                mensaje=(
-                    f"El insumo {insumo.nombre} ({insumo.codigo}) ha bajado a "
-                    f"{insumo.stock_actual} {insumo.unidad}. El mínimo es {insumo.stock_minimo}."
-                ),
+                titulo=titulo,
+                mensaje=mensaje,
                 insumo=insumo,
                 fecha_creacion=ahora,
-                leida=False
+                leida=False,
             )
             if request:
-                messages.warning(
-                    request,
-                    f"Alerta de Inventario: {insumo.nombre} en nivel crítico ({insumo.stock_actual} {insumo.unidad})"
-                )
+                (messages.error if sin_stock else messages.warning)(request, toast_msg)
+        elif alerta_actual.titulo != titulo or alerta_actual.mensaje != mensaje:
+            alerta_actual.titulo = titulo
+            alerta_actual.mensaje = mensaje
+            alerta_actual.fecha_creacion = ahora
+            alerta_actual.leida = False
+            alerta_actual.save(update_fields=['titulo', 'mensaje', 'fecha_creacion', 'leida'])
+            if request:
+                (messages.error if sin_stock else messages.warning)(request, toast_msg)
 
     # ------------------------------------------------------------------
-    # 2. PRODUCTOS DE CATÁLOGO (Stock Crítico)
+    # 2. PRODUCTOS DE CATÁLOGO (Sin Stock y Stock Crítico)
     # ------------------------------------------------------------------
     productos_criticos = Producto.objects.filter(activo=True, stock__lte=F('stock_critico'))
     ids_prod_criticos = list(productos_criticos.values_list('id', flat=True))
@@ -57,24 +90,45 @@ def verificar_y_generar_alertas_stock(request=None):
     Notificacion.objects.filter(tipo='PRODUCTO').exclude(producto_id__in=ids_prod_criticos).delete()
 
     for prod in productos_criticos:
-        existe_alerta = Notificacion.objects.filter(producto=prod, tipo='PRODUCTO').exists()
-        if not existe_alerta:
+        stock_fmt = _fmt_stock(prod.stock)
+        min_fmt = _fmt_stock(prod.stock_critico)
+        sin_stock = prod.stock <= 0
+
+        if sin_stock:
+            titulo = f"Producto Agotado (Sin Stock): {prod.nombre}"
+            mensaje = (
+                f"No queda stock disponible de {prod.nombre} en vitrina "
+                f"(0 {prod.unidad_medida}; mínimo configurado: {min_fmt})."
+            )
+            toast_msg = f"Producto Agotado: {prod.nombre} se quedó sin stock (0 {prod.unidad_medida})."
+        else:
+            titulo = f"Stock Bajo en Vitrina: {prod.nombre}"
+            mensaje = (
+                f"Quedan solo {stock_fmt} {prod.unidad_medida} de {prod.nombre} "
+                f"(mínimo configurado: {min_fmt})."
+            )
+            toast_msg = f"Alerta de Producto: Queda poco stock de {prod.nombre} ({stock_fmt} {prod.unidad_medida})."
+
+        alerta_actual = Notificacion.objects.filter(producto=prod, tipo='PRODUCTO').first()
+        if not alerta_actual:
             Notificacion.objects.create(
                 tipo='PRODUCTO',
-                titulo=f"Stock Bajo en Vitrina: {prod.nombre}",
-                mensaje=(
-                    f"Quedan solo {prod.stock} {prod.unidad_medida} de {prod.nombre} "
-                    f"(Mínimo configurado: {prod.stock_critico})."
-                ),
+                titulo=titulo,
+                mensaje=mensaje,
                 producto=prod,
                 fecha_creacion=ahora,
-                leida=False
+                leida=False,
             )
             if request:
-                messages.warning(
-                    request,
-                    f"Alerta de Producto: Queda poco stock de {prod.nombre} ({prod.stock} {prod.unidad_medida})"
-                )
+                (messages.error if sin_stock else messages.warning)(request, toast_msg)
+        elif alerta_actual.titulo != titulo or alerta_actual.mensaje != mensaje:
+            alerta_actual.titulo = titulo
+            alerta_actual.mensaje = mensaje
+            alerta_actual.fecha_creacion = ahora
+            alerta_actual.leida = False
+            alerta_actual.save(update_fields=['titulo', 'mensaje', 'fecha_creacion', 'leida'])
+            if request:
+                (messages.error if sin_stock else messages.warning)(request, toast_msg)
 
     # ------------------------------------------------------------------
     # 3. MARGEN DE GANANCIA Y RENTABILIDAD (HU-EP002-005 / CP-036)

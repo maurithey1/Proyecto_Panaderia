@@ -1,0 +1,146 @@
+{% extends 'core/base_cajero.html' %}
+{% load static formato %}
+
+{% block titulo %}Pedidos Web{% endblock %}
+
+{% block contenido %}
+
+<div class="pweb-contenedor">
+  <header class="pweb-header">
+    <div>
+      <h1 class="pweb-titulo">Bandeja de Pedidos Web</h1>
+      <p class="pweb-subtitulo">Seguimiento operativo de compras online pagadas, preparación, retiro en tienda y despacho.</p>
+    </div>
+
+    <div class="pweb-contador-box" aria-label="Resumen de pedidos web pendientes">
+      <div class="pweb-contador-num">{{ total_pendientes }}</div>
+      <div class="pweb-contador-info">
+        <strong>Pedidos activos por entregar</strong>
+        <small>{{ conteos.pagados }} nuevos · {{ conteos.preparacion }} en prep. · {{ conteos.listos }} listos</small>
+      </div>
+    </div>
+  </header>
+
+  <nav class="pweb-tabs" aria-label="Filtrar pedidos web por estado">
+    <a href="?estado=PAGADO" class="pweb-tab{% if estado_filtro == 'PAGADO' %} activo{% endif %}">
+      <span>Pagados / Nuevos</span>
+      <span class="pweb-tab__badge">{{ conteos.pagados }}</span>
+    </a>
+    <a href="?estado=PREPARACION" class="pweb-tab{% if estado_filtro == 'PREPARACION' %} activo{% endif %}">
+      <span>En preparación</span>
+      <span class="pweb-tab__badge">{{ conteos.preparacion }}</span>
+    </a>
+    <a href="?estado=LISTO" class="pweb-tab{% if estado_filtro == 'LISTO' %} activo{% endif %}">
+      <span>Listos</span>
+      <span class="pweb-tab__badge">{{ conteos.listos }}</span>
+    </a>
+    <a href="?estado=ENTREGADO" class="pweb-tab{% if estado_filtro == 'ENTREGADO' %} activo{% endif %}">
+      <span>Entregados</span>
+      <span class="pweb-tab__badge">{{ conteos.entregados }}</span>
+    </a>
+    <a href="?estado=TODOS" class="pweb-tab{% if estado_filtro == 'TODOS' %} activo{% endif %}">
+      <span>Todos</span>
+      <span class="pweb-tab__badge">{{ conteos.todos }}</span>
+    </a>
+  </nav>
+
+  {% if pedidos %}
+    <div class="pweb-grid">
+      {% for pedido in pedidos %}
+        <article class="pweb-card{% if pedido.es_despacho %} pweb-card--despacho{% endif %}{% if pedido.estado == 'ENTREGADO' %} pweb-card--entregado{% endif %}">
+          <div>
+            <div class="pweb-card__top">
+              <div>
+                <div class="pweb-folio">Pedido {{ pedido.numero }}</div>
+                <div class="pweb-fecha">{{ pedido.fecha|date:"d/m/Y H:i" }} hrs</div>
+              </div>
+
+              <div class="pweb-badges">
+                {% if pedido.es_despacho %}
+                  <span class="pweb-badge pweb-badge--despacho">
+                    <svg class="icono" aria-hidden="true"><use href="#i-despacho"/></svg>
+                    Despacho a domicilio
+                  </span>
+                {% else %}
+                  <span class="pweb-badge pweb-badge--retiro">
+                    <svg class="icono" aria-hidden="true"><use href="#i-tienda"/></svg>
+                    Retiro en local
+                  </span>
+                {% endif %}
+
+                <span class="pweb-badge pweb-badge--estado-{{ pedido.estado }}">
+                  {{ pedido.get_estado_display }}
+                </span>
+              </div>
+            </div>
+
+            <div class="pweb-cliente" style="margin-top: 10px;">
+              <strong>{{ pedido.nombre_cliente_display }}</strong>
+              {% if pedido.telefono_contacto %}
+                <small>Tel: {{ pedido.telefono_contacto }}</small>
+              {% endif %}
+            </div>
+
+            <div class="pweb-entrega-box{% if pedido.es_despacho %} pweb-entrega-box--despacho{% endif %}" style="margin-top: 10px;">
+              {% if pedido.es_despacho %}
+                <p class="pweb-entrega-linea"><strong>Dirección:</strong> {{ pedido.direccion_limpia }}</p>
+              {% endif %}
+              <p class="pweb-entrega-linea"><strong>Agenda:</strong> {{ pedido.franja_agendada }}</p>
+            </div>
+
+            <ul class="pweb-items" style="margin-top: 10px;">
+              {% for item in pedido.items_operativos %}
+                <li>
+                  <span><span class="pweb-items__cant">{{ item.cantidad }} {{ item.unidad }}</span> · {{ item.nombre }}</span>
+                  <span>{{ item.subtotal|clp }}</span>
+                </li>
+              {% endfor %}
+            </ul>
+          </div>
+
+          <div>
+            <div class="pweb-total-row" style="margin-bottom: 12px;">
+              <span>Total pagado ({% if pedido.pago %}{{ pedido.pago.metodo }}{% else %}Webpay{% endif %})</span>
+              <span>{{ pedido.total|clp }}</span>
+            </div>
+
+            <div class="pweb-acciones">
+              {% if pedido.siguiente_estado %}
+                <form method="post" action="{% url 'avanzar_estado_pedido_web' pedido.pk %}" data-form-avanzar-pedido style="flex: 1; display: flex; margin: 0;">
+                  {% csrf_token %}
+                  <input type="hidden" name="estado_actual" value="{{ pedido.estado }}">
+                  <input type="hidden" name="estado_filtro" value="{{ estado_filtro }}">
+                  <button
+                    type="submit"
+                    class="pweb-btn-avanzar pweb-btn-avanzar--{{ pedido.estado }}"
+                    {% if es_vista_previa %}disabled title="Deshabilitado en Modo Vista Previa"{% endif %}
+                  >
+                    {{ pedido.texto_accion }} →
+                  </button>
+                </form>
+              {% endif %}
+
+              <a href="{% url 'comprobante_pedido' pedido.pk %}" class="pweb-btn-comprobante" title="Ver comprobante">
+                <svg class="icono" aria-hidden="true"><use href="#i-comprobante"/></svg>
+                <span>Comprobante</span>
+              </a>
+            </div>
+          </div>
+        </article>
+      {% endfor %}
+    </div>
+  {% else %}
+    <div class="pweb-vacio">
+      <p style="margin: 0 0 8px; font-weight: 700; font-size: 1.05rem;">No hay pedidos web en esta vista.</p>
+      <p style="margin: 0 0 14px; font-size: 0.92rem;">Cambia de pestaña para revisar otros estados o consulta el listado completo.</p>
+      {% if estado_filtro != 'TODOS' %}
+        <a href="?estado=TODOS" class="pweb-btn-comprobante">Ver todos los pedidos web ({{ conteos.todos }})</a>
+      {% endif %}
+    </div>
+  {% endif %}
+</div>
+{% endblock %}
+
+{% block scripts %}
+  <script src="{% static 'js/pedidos_web_pos.js' %}"></script>
+{% endblock %}

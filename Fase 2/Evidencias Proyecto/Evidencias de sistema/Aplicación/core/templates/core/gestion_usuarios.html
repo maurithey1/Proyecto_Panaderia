@@ -123,7 +123,7 @@
 
 <!-- MODAL 1: REGISTRAR NUEVO PERSONAL -->
 <dialog id="modalUsuario" class="admin-modal">
-  <form method="POST" action="{% url 'crear_personal' %}" class="admin-modal__content">
+  <form method="POST" action="{% url 'crear_personal' %}" class="admin-modal__content" autocomplete="off">
     {% csrf_token %}
     <h3>Registrar Nuevo Personal</h3>
     
@@ -173,7 +173,7 @@
 
     <div class="campo">
       <label>Contraseña:</label>
-      <input type="password" name="password" class="entrada" required>
+      <input type="password" name="password" class="entrada" autocomplete="new-password" required>
     </div>
 
     <div class="registro-acciones">
@@ -185,7 +185,7 @@
 
 <!-- MODAL 2: EDITAR PERSONAL -->
 <dialog id="modalEditarUsuario" class="admin-modal">
-  <form method="POST" id="formEditarUsuario" action="" class="admin-modal__content">
+  <form method="POST" id="formEditarUsuario" action="" class="admin-modal__content" autocomplete="off">
     {% csrf_token %}
     <h3>Editar Datos del Personal</h3>
     
@@ -247,7 +247,7 @@
 
 <!-- MODAL 3: CONFIRMAR DESACTIVACIÓN DE PERSONAL (CAMBIADO A FORMULARIO POST SEGURO) -->
 <dialog id="modalDesactivarUsuario" class="admin-modal">
-  <form method="POST" id="formDesactivarUsuario" action="" class="admin-modal__content">
+  <form method="POST" id="formDesactivarUsuario" action="" class="admin-modal__content" autocomplete="off">
     {% csrf_token %}
     <h3>Desactivar Usuario</h3>
     
@@ -269,7 +269,7 @@
 
 <!-- MODAL 4: CONFIRMAR REACTIVACIÓN DE PERSONAL -->
 <dialog id="modalReactivarUsuario" class="admin-modal">
-  <form method="POST" id="formReactivarUsuario" action="" class="admin-modal__content">
+  <form method="POST" id="formReactivarUsuario" action="" class="admin-modal__content" autocomplete="off">
     {% csrf_token %}
     <h3>Reactivar Usuario</h3>
     

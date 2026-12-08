@@ -33,14 +33,15 @@
                 data-categoria="{{ producto.categoria.id }}" 
                 data-nombre="{{ producto.nombre }}"
                 data-id="{{ producto.id }}"
-                data-stock="{{ producto.stock }}"
+                data-unidad="{{ producto.unidad_medida }}"
+                data-stock="{{ producto.stock|stringformat:'f' }}"
                 data-precio="{{ producto.precio|floatformat:'0u' }}">
           
           <div class="cajero-prod-card__img">
             <!-- Badge de Stock en la esquina superior de la imagen -->
             {% if producto.stock > 0 %}
               <span class="cajero-badge-stock {% if producto.stock <= producto.stock_critico %}bajo{% endif %}">
-                Stock: {{ producto.stock }}
+                Stock: {{ producto.stock|floatformat:"-2" }}
               </span>
             {% else %}
               <span class="cajero-badge-stock sin-stock">Agotado</span>
@@ -196,5 +197,56 @@
     </div>
   </aside>
 
+</div>
+
+<!-- Modal de Comprobante al Completar Venta POS (CP-081) -->
+<div id="modalComprobantePos" role="dialog" aria-modal="true" aria-labelledby="tituloModalComprobantePos"
+     style="display: none; position: fixed; inset: 0; z-index: 1000; background: rgba(0, 0, 0, 0.55); align-items: center; justify-content: center; padding: 16px;">
+  <div style="background: #fff; border-radius: 12px; max-width: 440px; width: 100%; padding: 24px; box-shadow: 0 12px 32px rgba(0,0,0,0.2); border: 1px solid var(--borde);">
+    <div style="display: flex; justify-content: space-between; align-items: flex-start; gap: 12px; margin-bottom: 12px;">
+      <div>
+        <span style="display: inline-block; font-size: 0.78rem; font-weight: 700; color: #1b6b3a; background: #e8f5ee; padding: 3px 8px; border-radius: 999px; margin-bottom: 6px;">
+          Venta completada
+        </span>
+        <h3 id="tituloModalComprobantePos" style="margin: 0; font-size: 1.25rem; color: var(--cafe-oscuro, #4A2E18);">
+          Comprobante N° <span id="modalCompNumero">0</span>
+        </h3>
+      </div>
+      <button type="button" id="btnCerrarModalCompX" aria-label="Cerrar"
+              style="background: none; border: none; font-size: 1.4rem; line-height: 1; cursor: pointer; color: #666;">
+        &times;
+      </button>
+    </div>
+
+    <div style="background: var(--crema, #faf6f0); border: 1px solid var(--borde); border-radius: 8px; padding: 12px 14px; margin-bottom: 18px; font-size: 0.92rem;">
+      <div style="display: flex; justify-content: space-between; margin-bottom: 6px;">
+        <span>Medio de pago:</span>
+        <strong id="modalCompMetodo">Efectivo</strong>
+      </div>
+      <div style="display: flex; justify-content: space-between; margin-bottom: 6px;">
+        <span>Total pagado:</span>
+        <strong id="modalCompTotal">$0</strong>
+      </div>
+      <div id="modalCompFilaVuelto" style="display: flex; justify-content: space-between; color: #1b6b3a;">
+        <span>Vuelto entregado:</span>
+        <strong id="modalCompVuelto">$0</strong>
+      </div>
+    </div>
+
+    <div style="display: flex; flex-direction: column; gap: 10px;">
+      <a id="btnAbrirPdfPos" href="#" target="_blank" rel="noopener" class="boton boton--primario"
+         style="width: 100%; justify-content: center; text-align: center;">
+        Abrir Comprobante PDF
+      </a>
+      <a id="btnDescargarPdfPos" href="#" download class="boton boton--contorno"
+         style="width: 100%; justify-content: center; text-align: center;">
+        Descargar PDF
+      </a>
+      <button type="button" id="btnNuevaVentaPos" class="cajero-btn-cancelar"
+              style="width: 100%; margin-top: 4px;">
+        Continuar / Nueva Venta
+      </button>
+    </div>
+  </div>
 </div>
 {% endblock %}

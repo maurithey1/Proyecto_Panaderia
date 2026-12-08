@@ -71,8 +71,8 @@
           <option value="">Selecciona qué se perdió</option>
           <optgroup label="Productos de la panadería" data-grupo="producto">
             {% for o in opciones.productos %}
-              <option value="{{ o.valor }}" data-nombre="{{ o.nombre }}" data-stock="{{ o.stock|unlocalize }}"
-                      data-unidad="{{ o.unidad }}" data-precio="{{ o.precio }}"
+              <option value="{{ o.valor }}" data-nombre="{{ o.nombre }}" data-stock="{{ o.stock }}"
+                      data-unidad="{{ o.unidad }}" data-precio="{{ o.precio }}" data-decimales="{{ o.decimales }}"
                       {% if o.valor == formulario.item %}selected{% endif %}{% if o.sin_stock %} disabled{% endif %}>
                 {{ o.etiqueta }}
               </option>

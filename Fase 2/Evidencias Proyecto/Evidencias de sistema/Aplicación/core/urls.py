@@ -25,8 +25,6 @@ urlpatterns = [
     # Comprobantes y Boletas
     path('comprobante/<int:pedido_id>/', views.comprobante_pedido, name='comprobante_pedido'),
     path('comprobante/<int:pedido_id>/pdf/', views.descargar_comprobante_pdf, name='descargar_comprobante_pdf'),
-    path('boleta-demo/<int:pedido_id>/', views.comprobante_pedido, name='boleta_simulada'),
-    path('boleta-demo/<int:pedido_id>/pdf/', views.descargar_comprobante_pdf),
 
     # Panel Administrador
     path('panel-admin/', views.inicio_admin, name='inicio_admin'),
@@ -81,6 +79,7 @@ urlpatterns = [
     path('panel-admin/ordenes-compra/graficos/', views.graficos_adquisicion, name='graficos_adquisicion'),
     path('panel-admin/ordenes-compra/graficos/detalle/', views.detalle_adquisicion, name='detalle_adquisicion'),
     path('panel-admin/ordenes-compra/crear/', views.crear_orden_compra, name='crear_orden_compra'),
+    path('panel-admin/ordenes-compra/<int:pk>/editar/', views.editar_orden_compra, name='editar_orden_compra'),
     path('panel-admin/ordenes-compra/<int:pk>/pdf/', views.ver_orden_compra_pdf, name='ver_orden_compra_pdf'),
     path('panel-admin/ordenes-compra/<int:pk>/descargar-pdf/', views.descargar_orden_compra_pdf, name='descargar_orden_compra_pdf'),
     path('panel-admin/ordenes-compra/<int:pk>/enviar-email/', views.enviar_orden_compra_email, name='enviar_orden_compra_email'),
@@ -89,10 +88,13 @@ urlpatterns = [
 
     # Punto de Venta POS (Cajero)
     path('pos/', views.inicio_cajero, name='inicio_cajero'),
+    path('pos/pedidos-web/', views.pedidos_web_pos, name='pedidos_web_pos'),
+    path('pos/pedidos-web/<int:pedido_id>/avanzar/', views.avanzar_estado_pedido_web, name='avanzar_estado_pedido_web'),
     path('pos/buscar-cliente/', views.buscar_cliente_pos, name='buscar_cliente_pos'),
     path('pos/finalizar-venta/', views.finalizar_venta_pos, name='finalizar_venta_pos'),
     path('pos/historial/', views.historial_ventas_pos, name='historial_ventas_pos'),
     path('pos/historial/<int:pedido_id>/detalle/', views.detalle_venta_pos, name='detalle_venta_pos'),
+    path('pos/historial/<int:pedido_id>/anular/', views.anular_venta_pos, name='anular_venta_pos'),
     path('pos/apertura/', views.apertura_caja, name='apertura_caja'),
     path('pos/cierre/', views.cierre_caja, name='cierre_caja'),
 

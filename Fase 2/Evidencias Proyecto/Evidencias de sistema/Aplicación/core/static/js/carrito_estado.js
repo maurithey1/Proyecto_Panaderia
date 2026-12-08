@@ -113,6 +113,7 @@
         reemplazar('.compra__tabla-contenedor', nuevo);
         reemplazar('.compra__seccion-fidelizacion', nuevo);
         reemplazar('#agenda-panel', nuevo);
+        reemplazar('#carrito-aviso-stock', nuevo);
 
         var inputPuntosDespues = document.getElementById('puntos-a-canjear');
         if (inputPuntosDespues && canjePrevio > 0) {

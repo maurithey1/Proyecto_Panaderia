@@ -38,7 +38,7 @@
 
       <div id="js-alerta" class="alerta" style="display: none;" role="alert"></div>
 
-      <form method="POST" action="{% url 'registro' %}" id="form-registro" novalidate>
+      <form method="POST" action="{% url 'registro' %}" id="form-registro" novalidate autocomplete="off">
         {% csrf_token %}
 
         <!-- ==========================================

@@ -268,7 +268,9 @@
         <div class="kpi-panel-grafico__cabecera">
           <div>
             <h3>Preferencia de Entrega Web (%)</h3>
-            <span class="kpi-panel-grafico__bajada">Retiro en local vs Despacho en La Florida</span>
+            <span class="kpi-panel-grafico__bajada">
+              Retiro en local vs Despacho a domicilio{% if tienda.zona_despacho %} ({{ tienda.zona_despacho }}){% elif tienda.comuna %} ({{ tienda.comuna }}){% endif %}
+            </span>
           </div>
         </div>
         <div class="kpi-canvas-wrapper">
@@ -471,7 +473,7 @@
               <tr>
                 <td><span class="kpi-badge-tipo kpi-badge-tipo--prod">Producto</span></td>
                 <td><strong>{{ prod.nombre }}</strong></td>
-                <td>{{ prod.stock }} {{ prod.get_unidad_medida_display }}</td>
+                <td>{{ prod.stock|floatformat:"-2" }} {{ prod.get_unidad_medida_display }}</td>
                 <td>{{ prod.stock_critico }} {{ prod.get_unidad_medida_display }}</td>
                 <td><span class="badge-alerta-critico">Stock crítico</span></td>
               </tr>
@@ -481,8 +483,8 @@
               <tr>
                 <td><span class="kpi-badge-tipo kpi-badge-tipo--ins">Insumo</span></td>
                 <td><strong>{{ ins.nombre }}</strong></td>
-                <td>{{ ins.total_kg }} {{ ins.unidad }}</td>
-                <td>{{ ins.stock_minimo }} {{ ins.unidad }}</td>
+                <td>{{ ins.total_kg|floatformat:"-2" }} {{ ins.unidad }}</td>
+                <td>{{ ins.stock_minimo|floatformat:"-2" }} {{ ins.unidad }}</td>
                 <td><span class="badge-alerta-critico">Insumo bajo mínimo</span></td>
               </tr>
             {% endfor %}

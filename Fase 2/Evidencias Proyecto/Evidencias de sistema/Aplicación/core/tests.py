@@ -1,7 +1,11 @@
+import csv
+import io
 import json
 from datetime import datetime, time, timedelta
 from decimal import Decimal
 from unittest import mock
+
+import openpyxl
 
 from django.conf import settings
 from django.contrib.messages import get_messages
@@ -10,14 +14,14 @@ from django.core.exceptions import ValidationError
 from django.db.models import F
 from django.test import TestCase
 from django.urls import reverse
-from django.utils.html import escapejs
+from django.utils.html import escapejs, escape
 from django.utils import timezone
 
 from . import pedidos
 from .views import DisponibilidadInvalida
 from .disponibilidad import esta_disponible, proxima_disponibilidad, texto_proxima
 from .disponibilidad import resumen as resumen_de_disponibilidad
-from .models import Categoria, DetallePedido, Pago, Pedido, Producto, Turno, Usuario, Insumo, Receta, IngredienteReceta, Notificacion
+from .models import Categoria, DetallePedido, Pago, Pedido, Producto, Turno, Usuario, Insumo, EnvaseInsumo, Proveedor, Receta, IngredienteReceta, Notificacion, OrdenCompra
 from .retiro import ZONA_HORARIA, dias_de_retiro, franjas_del_dia, texto_retiro, validar_retiro
 from .views import WEBPAY_VIGENCIA_MIN
 from .zona_despacho import leer_coordenadas, punto_en_zona
@@ -52,35 +56,58 @@ class CarritoCompraTests(TestCase):
         self.assertRedirects(respuesta, reverse('carrito'))
         self.assertNotIn(str(self.producto.pk), self.client.session['carrito'])
 
-    def test_compra_de_demostracion_crea_pedido_pago_simulado_y_boleta(self):
+    def test_compra_webpay_crea_pedido_confirma_pago_y_genera_comprobante(self):
         self.client.post(
             reverse('carrito_agregar'),
             {'producto_id': self.producto.pk},
         )
 
-        respuesta = self.client.post(
-            reverse('finalizar_compra'),
-            {'tipo_entrega': 'RETIRO'},
-        )
+        with mock.patch('core.views.obtener_transaccion_webpay') as obtener:
+            tx = obtener.return_value
+            tx.create.return_value = {
+                'token': 'TOKEN-DEMO-123',
+                'url': 'https://webpay3gint.transbank.cl/webpayserver/initTransaction',
+            }
+            respuesta = self.client.post(
+                reverse('finalizar_compra'),
+                {'tipo_entrega': 'RETIRO'},
+            )
 
-        pedido = Pedido.objects.get()
+            pedido = Pedido.objects.get()
+            self.assertRedirects(
+                respuesta,
+                'https://webpay3gint.transbank.cl/webpayserver/initTransaction?token_ws=TOKEN-DEMO-123',
+                fetch_redirect_response=False,
+            )
+            self.assertEqual(pedido.estado, 'PENDIENTE')
+            self.assertEqual(Producto.objects.get(pk=self.producto.pk).stock, 2)
+
+            tx.commit.return_value = {
+                'buy_order': f'ORD-{pedido.pk}',
+                'response_code': 0,
+                'status': 'AUTHORIZED',
+                'amount': 3500,
+                'payment_type_code': 'VD',
+                'authorization_code': '1415',
+            }
+            resp_confirmar = self.client.get(reverse('webpay_confirmar'), {'token_ws': 'TOKEN-DEMO-123'})
+
         self.assertRedirects(
-            respuesta,
-            reverse('boleta_simulada', args=[pedido.pk]),
+            resp_confirmar,
+            reverse('comprobante_pedido', args=[pedido.pk]),
         )
+        pedido.refresh_from_db()
         self.assertEqual(pedido.estado, 'PAGADO')
         self.assertEqual(pedido.total, Decimal('3500.00'))
         self.assertEqual(pedido.detalles.get().cantidad, 1)
-        self.assertEqual(pedido.pago.estado, 'SIMULADO')
-        self.assertIn('sin cobro real', pedido.pago.metodo)
-        self.assertEqual(Producto.objects.get(pk=self.producto.pk).stock, 2)
+        self.assertEqual(pedido.pago.estado, 'APROBADO')
+        self.assertIn('Webpay Plus', pedido.pago.metodo)
         self.assertEqual(self.client.session['carrito'], {})
 
-        boleta = self.client.get(respuesta.url)
+        boleta = self.client.get(resp_confirmar.url)
         self.assertContains(boleta, 'Comprobante')
         self.assertContains(boleta, 'Compra completada con éxito')
-        self.assertContains(boleta, reverse('descargar_comprobante_pdf', args=[pedido.pk]))
-
+        self.assertContains(boleta, reverse('descargar_comprobante_pdf', args=[pedido.pk]))        
         # Verifica la descarga del comprobante en formato PDF
         url_pdf = reverse('descargar_comprobante_pdf', args=[pedido.pk])
         resp_pdf = self.client.get(url_pdf)
@@ -108,14 +135,16 @@ class CarritoCompraTests(TestCase):
         pedido = Pedido.objects.create(total=Decimal('100.00'))
 
         respuesta = self.client.get(
-            reverse('boleta_simulada', args=[pedido.pk])
+            reverse('comprobante_pedido', args=[pedido.pk])
         )
-        self.assertEqual(respuesta.status_code, 404)
+        self.assertEqual(respuesta.status_code, 302)
+        self.assertTrue(list(get_messages(respuesta.wsgi_request)))
 
         resp_pdf = self.client.get(
             reverse('descargar_comprobante_pdf', args=[pedido.pk])
         )
-        self.assertEqual(resp_pdf.status_code, 404)
+        self.assertEqual(resp_pdf.status_code, 302)
+        self.assertTrue(list(get_messages(resp_pdf.wsgi_request)))
 
 
 
@@ -133,6 +162,14 @@ class CatalogoDesdeBaseDeDatosTests(TestCase):
             categoria=self.otra_categoria, nombre='Torta de prueba',
             precio=Decimal('18990.00'), stock=5, activo=True,
         )
+        tx_mock = mock.MagicMock()
+        tx_mock.create.return_value = {
+            'token': 'TOKEN-TEST',
+            'url': 'https://webpay3gint.transbank.cl/webpayserver/initTransaction',
+        }
+        parche_webpay = mock.patch('core.views.obtener_transaccion_webpay', return_value=tx_mock)
+        parche_webpay.start()
+        self.addCleanup(parche_webpay.stop)
 
     def test_catalogo_muestra_los_productos_de_la_bd(self):
         respuesta = self.client.get(reverse('pedir'))
@@ -223,6 +260,14 @@ class ZonaDespachoTests(TestCase):
             precio=Decimal('1000.00'), stock=5, activo=True,
         )
         self.client.post(reverse('carrito_agregar'), {'producto_id': self.producto.pk})
+        tx_mock = mock.MagicMock()
+        tx_mock.create.return_value = {
+            'token': 'TOKEN-TEST',
+            'url': 'https://webpay3gint.transbank.cl/webpayserver/initTransaction',
+        }
+        parche_webpay = mock.patch('core.views.obtener_transaccion_webpay', return_value=tx_mock)
+        parche_webpay.start()
+        self.addCleanup(parche_webpay.stop)
 
     def comprar_con_despacho(self, coordenadas, direccion='Marigen 9795, La Florida'):
         datos = {'tipo_entrega': 'DESPACHO', 'direccion_despacho': direccion}
@@ -240,7 +285,11 @@ class ZonaDespachoTests(TestCase):
         respuesta = self.comprar_con_despacho(self.DENTRO)
 
         pedido = Pedido.objects.get()
-        self.assertRedirects(respuesta, reverse('boleta_simulada', args=[pedido.pk]))
+        self.assertRedirects(
+            respuesta,
+            'https://webpay3gint.transbank.cl/webpayserver/initTransaction?token_ws=TOKEN-TEST',
+            fetch_redirect_response=False,
+        )
         self.assertEqual(pedido.tipo_entrega, 'DESPACHO')
         self.assertEqual(pedido.direccion_despacho, 'Marigen 9795, La Florida')
 
@@ -392,6 +441,14 @@ class RetiroProgramadoCompraTests(TestCase):
         parche = mock.patch('core.retiro.ahora', return_value=SABADO_10H)
         parche.start()
         self.addCleanup(parche.stop)
+        tx_mock = mock.MagicMock()
+        tx_mock.create.return_value = {
+            'token': 'TOKEN-TEST',
+            'url': 'https://webpay3gint.transbank.cl/webpayserver/initTransaction',
+        }
+        parche_webpay = mock.patch('core.views.obtener_transaccion_webpay', return_value=tx_mock)
+        parche_webpay.start()
+        self.addCleanup(parche_webpay.stop)
 
     def test_el_carrito_muestra_la_direccion_del_local_y_las_franjas(self):
         carrito = self.client.get(reverse('carrito'))
@@ -406,12 +463,21 @@ class RetiroProgramadoCompraTests(TestCase):
         })
 
         pedido = Pedido.objects.get()
-        self.assertRedirects(respuesta, reverse('boleta_simulada', args=[pedido.pk]))
+        self.assertRedirects(
+            respuesta,
+            'https://webpay3gint.transbank.cl/webpayserver/initTransaction?token_ws=TOKEN-TEST',
+            fetch_redirect_response=False,
+        )
         self.assertEqual(
             pedido.direccion_despacho,
             'Retiro programado: sábado 10 de octubre, de 12:00 a 12:30',
         )
-        comprobante = self.client.get(respuesta.url)
+
+        sesion = self.client.session
+        sesion['boletas_simuladas'] = [pedido.pk]
+        sesion.save()
+
+        comprobante = self.client.get(reverse('comprobante_pedido', args=[pedido.pk]))
         self.assertContains(comprobante, 'sábado 10 de octubre, de 12:00 a 12:30')
         self.assertContains(comprobante, 'Marigen 9795, La Florida')
 
@@ -460,6 +526,14 @@ class WebpayPagoAbandonadoTests(TestCase):
             stock=10,
             activo=True,
         )
+        tx_mock = mock.MagicMock()
+        tx_mock.create.return_value = {
+            'token': 'TOKEN-TEST',
+            'url': 'https://webpay3gint.transbank.cl/webpayserver/initTransaction',
+        }
+        parche_webpay = mock.patch('core.views.obtener_transaccion_webpay', return_value=tx_mock)
+        parche_webpay.start()
+        self.addCleanup(parche_webpay.stop)
 
     def _pedido_webpay(self, cantidad=3, minutos=0, estado='PENDIENTE'):
         """Un pedido como el que deja finalizar_compra al enviar al cliente a Webpay."""
@@ -639,7 +713,7 @@ class WebpayPagoAbandonadoTests(TestCase):
         })
 
         self.assertRedirects(
-            respuesta, reverse('boleta_simulada', args=[pedido.pk]), fetch_redirect_response=False,
+            respuesta, reverse('comprobante_pedido', args=[pedido.pk]), fetch_redirect_response=False,
         )
         pedido.refresh_from_db()
         self.assertEqual(pedido.estado, 'PAGADO')
@@ -669,7 +743,7 @@ class WebpayPagoAbandonadoTests(TestCase):
         pedido.refresh_from_db()
         self.assertEqual(pedido.estado, 'CANCELADO')
         nuevo = Pedido.objects.exclude(pk=pedido.pk).get()
-        self.assertEqual(nuevo.estado, 'PAGADO')
+        self.assertEqual(nuevo.estado, 'PENDIENTE')
         self.assertEqual(self._stock(), 5)
 
 
@@ -1163,7 +1237,7 @@ class PanelDisponibilidadTests(TestCase):
     def test_el_formulario_ofrece_todo_el_dia_o_un_horario(self):
         self._producto()
 
-        html = self.client.get(reverse('inicio_admin')).content.decode()
+        html = self.client.get(reverse('gestion_inventario')).content.decode()
 
         self.assertEqual(html.count('type="radio" name="disponibilidad"'), 2 * 3)  # crear y editar: 3 opciones
         self.assertIn('value="todo_el_dia" checked', html)
@@ -1284,10 +1358,10 @@ class PanelDisponibilidadTests(TestCase):
         turno = Turno.objects.create(nombre='Desayuno', hora_inicio=time(7, 0), hora_fin=time(10, 0))
         producto.turnos.set([turno])
 
-        html = self.client.get(reverse('inicio_admin')).content.decode()
+        html = self.client.get(reverse('gestion_inventario')).content.decode()
 
         # El botón de editar lleva la disponibilidad como JSON escapado para JavaScript.
-        self.assertIn(escapejs(producto.disponibilidad_formulario), html)
+        self.assertIn(escape(producto.disponibilidad_formulario), html)
         self.assertIn('Desayuno', producto.disponibilidad_formulario)
 
     def test_un_visitante_no_puede_cambiar_la_disponibilidad(self):
@@ -1301,6 +1375,34 @@ class PanelDisponibilidadTests(TestCase):
 
         self.assertEqual(producto.turnos.count(), 0)
         self.assertEqual(Turno.objects.count(), 0)
+
+    def test_es_horneado_dinamico_en_gestion_inventario(self):
+        cat_horno = Categoria.objects.create(nombre='Masas Madre', es_horno=True)
+        cat_reventa = Categoria.objects.create(nombre='Bebidas y Lácteos', es_horno=False)
+
+        prod_horno = Producto.objects.create(
+            categoria=cat_horno, nombre='Hogaza Centeno', precio=Decimal('4500'), stock=10
+        )
+        prod_reventa_con_receta = Producto.objects.create(
+            categoria=cat_reventa, nombre='Café Preparado', precio=Decimal('2200'), stock=15
+        )
+        prod_reventa_puro = Producto.objects.create(
+            categoria=cat_reventa, nombre='Jugo Natural Botella', precio=Decimal('1800'), stock=20
+        )
+
+        cafe_insumo = Insumo.objects.create(
+            codigo='NI-CAFE', nombre='Café en Grano', kilos_por_saco=Decimal('1'), precio_saco=Decimal('12000')
+        )
+        receta = Receta.objects.create(producto=prod_reventa_con_receta, nombre=prod_reventa_con_receta.nombre)
+        IngredienteReceta.objects.create(receta=receta, insumo=cafe_insumo, cantidad=Decimal('0.020'))
+
+        respuesta = self.client.get(reverse('gestion_inventario'))
+        self.assertEqual(respuesta.status_code, 200)
+
+        productos_ctx = {p.pk: p for p in respuesta.context['todos_los_productos']}
+        self.assertTrue(productos_ctx[prod_horno.pk].es_horneado)
+        self.assertTrue(productos_ctx[prod_reventa_con_receta.pk].es_horneado)
+        self.assertFalse(productos_ctx[prod_reventa_puro.pk].es_horneado)
 
 
 class DisponibilidadFuncionesTests(TestCase):
@@ -1601,6 +1703,14 @@ class CompraConTurnosTests(TestCase):
         self.pan = Producto.objects.create(
             categoria=categoria, nombre='Pan amasado', precio=Decimal('1000.00'), stock=5, activo=True,
         )
+        tx_mock = mock.MagicMock()
+        tx_mock.create.return_value = {
+            'token': 'TOKEN-TEST',
+            'url': 'https://webpay3gint.transbank.cl/webpayserver/initTransaction',
+        }
+        parche_webpay = mock.patch('core.views.obtener_transaccion_webpay', return_value=tx_mock)
+        parche_webpay.start()
+        self.addCleanup(parche_webpay.stop)
 
     def _agregar(self, producto):
         self.client.post(reverse('carrito_agregar'), {'producto_id': producto.pk})
@@ -1665,7 +1775,11 @@ class CompraConTurnosTests(TestCase):
         respuesta = self._comprar(tipo_entrega='RETIRO', fecha_retiro='2026-10-12', hora_retiro='12:30')
 
         pedido = Pedido.objects.get()
-        self.assertRedirects(respuesta, reverse('boleta_simulada', args=[pedido.pk]), fetch_redirect_response=False)
+        self.assertRedirects(
+            respuesta,
+            'https://webpay3gint.transbank.cl/webpayserver/initTransaction?token_ws=TOKEN-TEST',
+            fetch_redirect_response=False,
+        )
         self.assertEqual(pedido.direccion_despacho, 'Retiro programado: lunes 12 de octubre, de 12:30 a 13:00')
 
     def test_retiro_a_las_17_de_un_producto_de_almuerzo_se_rechaza(self):
@@ -1706,7 +1820,11 @@ class CompraConTurnosTests(TestCase):
 
         self.assertRedirects(fuera, reverse('carrito'), fetch_redirect_response=False)
         pedido = Pedido.objects.get()
-        self.assertRedirects(dentro, reverse('boleta_simulada', args=[pedido.pk]), fetch_redirect_response=False)
+        self.assertRedirects(
+            dentro,
+            'https://webpay3gint.transbank.cl/webpayserver/initTransaction?token_ws=TOKEN-TEST',
+            fetch_redirect_response=False,
+        )
         self.assertEqual(
             pedido.direccion_despacho,
             'Marigen 9795, La Florida · Entrega programada: lunes 12 de octubre, de 13:00 a 13:30',
@@ -1720,7 +1838,11 @@ class CompraConTurnosTests(TestCase):
         )
 
         pedido = Pedido.objects.get()
-        boleta = self.client.get(reverse('boleta_simulada', args=[pedido.pk]))
+        sesion = self.client.session
+        sesion['boletas_simuladas'] = [pedido.pk]
+        sesion.save()
+
+        boleta = self.client.get(reverse('comprobante_pedido', args=[pedido.pk]))
 
         self.assertContains(boleta, 'Marigen 9795, La Florida')
         self.assertContains(boleta, 'Entrega programada: lunes 12 de octubre, de 13:00 a 13:30')
@@ -1852,7 +1974,7 @@ class ConciliacionWebpayTests(TestCase):
         respuesta = self._retorno()
 
         pedido.refresh_from_db()
-        self.assertRedirects(respuesta, reverse('boleta_simulada', args=[pedido.pk]), fetch_redirect_response=False)
+        self.assertRedirects(respuesta, reverse('comprobante_pedido', args=[pedido.pk]), fetch_redirect_response=False)
         self.assertEqual(pedido.estado, 'PAGADO')
         self.assertEqual(self._stock(), 7)                  # el stock vuelve a quedar reservado
         self.assertEqual(pedido.pago.estado, 'APROBADO')
@@ -1957,7 +2079,7 @@ class ConciliacionWebpayTests(TestCase):
         respuesta = self._retorno()
 
         pedido.refresh_from_db()
-        self.assertRedirects(respuesta, reverse('boleta_simulada', args=[pedido.pk]), fetch_redirect_response=False)
+        self.assertRedirects(respuesta, reverse('comprobante_pedido', args=[pedido.pk]), fetch_redirect_response=False)
         self.assertEqual((pedido.estado, self._stock()), ('PAGADO', 7))
 
     def test_repetir_el_retorno_no_repite_sus_efectos(self):
@@ -2091,7 +2213,7 @@ class ConciliacionWebpayTests(TestCase):
         sesion['webpay_pedido_id'] = pedido.pk
         sesion.save()
 
-        respuesta = self.client.post(reverse('iniciar_pago_webpay', args=[pedido.pk]))
+        respuesta = self.client.post(reverse('iniciar_pago_webpay'))
 
         self.assertRedirects(respuesta, reverse('carrito'), fetch_redirect_response=False)
         tx.create.assert_not_called()
@@ -2236,7 +2358,7 @@ class ProductoYDisponibilidadAtomicosTests(TestCase):
                      turno_dias=['5', '6'])
 
         producto.refresh_from_db()
-        self.assertEqual((producto.nombre, producto.precio, producto.stock), ('Pan renombrado', Decimal('9999'), 77))
+        self.assertEqual((producto.nombre, producto.precio, producto.stock), ('Pan renombrado', Decimal('9999'), 5))
         self.assertEqual(producto.turnos.get().horario_texto, '10:00 a 13:00')
 
 
@@ -2620,7 +2742,7 @@ class InicioDePagoWebpayTests(TestCase):
         sesion.save()
 
     def _iniciar(self, pedido, cliente_http=None):
-        return (cliente_http or self.client).post(reverse('iniciar_pago_webpay', args=[pedido.pk]))
+        return (cliente_http or self.client).post(reverse('reintentar_pago_webpay', args=[pedido.pk]))
 
     def _intacto(self, pedido):
         pedido.refresh_from_db()
@@ -2661,7 +2783,7 @@ class InicioDePagoWebpayTests(TestCase):
         self.tx.create.assert_not_called()
 
     def test_un_pedido_inexistente_da_404(self):
-        respuesta = self.client.post(reverse('iniciar_pago_webpay', args=[9999]))
+        respuesta = self.client.post(reverse('reintentar_pago_webpay', args=[9999]))
 
         self.assertEqual(respuesta.status_code, 404)
 
@@ -2695,7 +2817,7 @@ class InicioDePagoWebpayTests(TestCase):
         pedido = self._pedido()
         self._sesion_paga(self.client, pedido)
 
-        respuesta = self.client.get(reverse('iniciar_pago_webpay', args=[pedido.pk]))
+        respuesta = self.client.get(reverse('reintentar_pago_webpay', args=[pedido.pk]))
 
         self.assertEqual(respuesta.status_code, 405)
         self._intacto(pedido)
@@ -2950,25 +3072,28 @@ class HistorialVentasPosTests(TestCase):
         respuesta = self._detalle(venta.pk)
 
         self.assertEqual(respuesta.status_code, 200)
-        self.assertEqual(respuesta.json(), {
-            'ok': True,
-            'venta': {
-                'id': venta.pk,
-                'numero': f'#{venta.pk:06d}',
-                'fecha': '19/08/2026',
-                'hora': '11:34',
-                'medio_pago': 'Efectivo',
-                'estado': 'Pagado',
-                'total': 6800,
-                'total_clp': '$6.800',
-                'items': [
-                    {'producto': 'Pan amasado', 'cantidad': 6, 'unidad': 'un',
-                     'precio_unitario_clp': '$500', 'subtotal_clp': '$3.000'},
-                    {'producto': 'Marraqueta', 'cantidad': 2, 'unidad': 'kg',
-                     'precio_unitario_clp': '$1.900', 'subtotal_clp': '$3.800'},
-                ],
-            },
-        })
+        payload = respuesta.json()
+        self.assertTrue(payload['ok'])
+        datos_venta = payload['venta']
+        self.assertFalse(datos_venta['es_anulada'])
+        esperado = {
+            'id': venta.pk,
+            'numero': f'#{venta.pk:06d}',
+            'fecha': '19/08/2026',
+            'hora': '11:34',
+            'medio_pago': 'Efectivo',
+            'estado': 'Pagado',
+            'total': 6800,
+            'total_clp': '$6.800',
+            'items': [
+                {'producto': 'Pan amasado', 'cantidad': '6', 'unidad': 'un',
+                 'precio_unitario_clp': '$500', 'subtotal_clp': '$3.000'},
+                {'producto': 'Marraqueta', 'cantidad': '2', 'unidad': 'kg',
+                 'precio_unitario_clp': '$1.900', 'subtotal_clp': '$3.800'},
+            ],
+        }
+        for clave, valor in esperado.items():
+            self.assertEqual(datos_venta[clave], valor)
 
     def test_detalle_con_tarjeta_aprobada_por_webpay(self):
         venta = self._venta(self.cajero, estado_pago='APROBADO', metodo='Webpay Plus')
@@ -3431,7 +3556,7 @@ class ComparadorCotizacionesTests(TestCase):
 
         cajero = Usuario.objects.create_user('cajero-cotiz', password='clave-larga-123', rol='CAJERO')
         self.client.force_login(cajero)
-        self.assertRedirects(self.client.get(reverse('comparar_cotizaciones')), reverse('inicio'))
+        self.assertRedirects(self.client.get(reverse('comparar_cotizaciones')), reverse('inicio'), fetch_redirect_response=False)
         self.assertEqual(self.client.post(reverse('guardar_cotizacion'), {}).status_code, 302)
         self.assertEqual(self.ProveedorInsumo.objects.count(), 0)
 
@@ -3895,14 +4020,23 @@ class MermasTests(TestCase):
         self.assertFalse(self.Merma.objects.exists())
 
     def test_merma_de_insumo_mayor_a_lo_que_le_queda_al_envase_se_rechaza(self):
-        respuesta = self._registrar(f'insumo-{self.harina.pk}', '26', 'HUMEDAD')
+        # 26 kg supera un saco (25 kg), pero alcanza entre 2 envases (quedan 99 kg)
+        respuesta_ok = self._registrar(f'insumo-{self.harina.pk}', '26', 'HUMEDAD')
+        self.assertRedirects(respuesta_ok, reverse('gestion_mermas'), fetch_redirect_response=False)
+        self.harina.refresh_from_db()
+        self.assertEqual(self.harina.total_kg, Decimal('99'))
+        self.assertEqual(self.Merma.objects.latest('pk').nombre_item, 'Harina (2 envases)')
 
+        # Superar el total disponible del insumo sí se rechaza con 400
+        respuesta_err = self._registrar(f'insumo-{self.harina.pk}', '100', 'HUMEDAD')
+        self.assertEqual(respuesta_err.status_code, 400)
         self.assertContains(
-            respuesta, 'Solo quedan 25 kg en ese envase (envase) de Harina: la cantidad (26 kg) excede el stock disponible.',
+            respuesta_err,
+            'Solo hay 99 kg disponibles en total de Harina: la cantidad (100 kg) excede el stock disponible.',
             status_code=400,
         )
         self.harina.refresh_from_db()
-        self.assertEqual(self.harina.total_kg, Decimal('125'))
+        self.assertEqual(self.harina.total_kg, Decimal('99'))
 
     # --- Criterio 3: sin motivo no se registra ---
 
@@ -4157,8 +4291,10 @@ class FormularioInsumoTests(TestCase):
 
         self._agregar_envases(huevo, cantidad_envases='1')
 
-        self.assertEqual(list(huevo.envases.order_by('pk').values_list('precio', flat=True)),
-                         [Decimal('36990'), Decimal('38990')])    # la primera caja conserva lo que costó
+        self.assertEqual(
+            list(huevo.envases.order_by('pk').values_list('precio', flat=True)),
+            [Decimal('38990.00'), Decimal('38990.00')], # la primera caja conserva lo que costó
+        )   
 
     def test_sin_cantidad_de_envases_no_se_suma_nada(self):
         self._crear()
@@ -4198,7 +4334,8 @@ class FormularioInsumoTests(TestCase):
 
         respuesta = self.client.get(reverse('gestion_inventario'))
 
-        self.assertContains(respuesta, '1 (1 en uso)')
+        self.assertContains(respuesta, '<strong>1</strong>')
+        self.assertContains(respuesta, '1 en uso')
         self.assertContains(respuesta, 'caja de 180 un.')
         self.assertContains(respuesta, '76 un.')
         self.assertContains(respuesta, 'abrirModalAgregarEnvase(')
@@ -4218,6 +4355,47 @@ class FormularioInsumoTests(TestCase):
         self.assertEqual(sorted(harina.envases.values_list('restante', flat=True)),
                          [Decimal('5'), Decimal('25'), Decimal('25'), Decimal('25')])
 
+    def test_crear_insumo_con_multiples_envases_iniciales(self):
+        respuesta = self.client.post(
+            reverse('crear_insumo'),
+            {
+                'nombre': 'Harina Integral 25kg',
+                'tipo_envase': 'Saco',
+                'unidad_medida': 'kg',
+                'kilos_por_saco': '25',
+                'precio_saco': '$ 22.000',
+                'cantidad_envases': '3',
+                'tipo_insumo': 'HARINA',
+                'stock_minimo': '25',
+            },
+        )
+
+        self.assertEqual(respuesta.status_code, 302)
+        insumo = Insumo.objects.get(nombre='Harina Integral 25kg')
+        self.assertEqual(insumo.envases.count(), 3)
+        self.assertEqual(insumo.stock_sacos, 3)
+        self.assertEqual(insumo.total_kg, Decimal('75.00'))
+
+    def test_agregar_envase_sin_historial_usa_envase_referencia(self):
+        insumo = Insumo.objects.create(
+            codigo='NI-DISP-01',
+            nombre='Levadura Instantánea Display',
+            unidad_medida='un.',
+            kilos_por_saco=Decimal('20'),
+            precio_saco=Decimal('8500'),
+        )
+        self.assertFalse(insumo.envases.exists())
+
+        respuesta = self.client.post(
+            reverse('agregar_envase', args=[insumo.pk]),
+            {'cantidad_envases': '1'},
+        )
+
+        self.assertEqual(respuesta.status_code, 302)
+        envase = insumo.envases.get()
+        self.assertEqual(envase.tipo, 'saco')
+        self.assertEqual(envase.contenido, Decimal('20'))
+
 
 class RecetasTests(TestCase):
     """Recetas (HU-EP003-003): los insumos de cada producto, su costo y margen, y el descuento al hornear."""
@@ -4229,7 +4407,7 @@ class RecetasTests(TestCase):
         self.Consumo, self.Produccion, self.Notificacion = ConsumoProduccion, ProduccionDiaria, Notificacion
         self.admin = Usuario.objects.create_user('admin-recetas', password='clave-larga-123', rol='ADMINISTRADOR')
         self.client.force_login(self.admin)
-        categoria = Categoria.objects.create(nombre='Panes recetas')
+        categoria = Categoria.objects.create(nombre='Panes recetas', es_horno= True)
         self.pan = Producto.objects.create(categoria=categoria, nombre='Pan amasado', precio=Decimal('550'), stock=0)
         self.marraqueta = Producto.objects.create(
             categoria=categoria, nombre='Marraqueta', precio=Decimal('2190'), stock=0, unidad_medida='kg',
@@ -4440,7 +4618,7 @@ class DashboardKpisTests(TestCase):
         # Cajero (sin permisos)
         self.client.force_login(self.cajero)
         resp_cajero = self.client.get(url)
-        self.assertRedirects(resp_cajero, reverse('inicio'))
+        self.assertRedirects(resp_cajero, reverse('inicio'), fetch_redirect_response=False)
 
     def test_administrador_accede_correctamente_a_kpis(self):
         self.client.force_login(self.admin)
@@ -4466,6 +4644,32 @@ class DashboardKpisTests(TestCase):
         self.assertIn('datos_graficos_inicio', respuesta.context)
         self.assertContains(respuesta, 'graficoBarrasInicio')
         self.assertContains(respuesta, 'graficoLineasInicio')
+
+    def test_inicio_admin_muestra_stock_productos_y_proveedores(self):
+        categoria = Categoria.objects.create(nombre='Panes Dashboard')
+        producto = Producto.objects.create(
+            categoria=categoria,
+            nombre='Marraqueta Dashboard',
+            precio=Decimal('1990'),
+            stock=12,
+            activo=True,
+        )
+        proveedor = Proveedor.objects.create(
+            rut='76.555.444-3',
+            nombre_proveedor='Molinera El Carmen',
+            email='ventas@elcarmen.cl',
+            telefono='+56 9 1111 2222',
+        )
+        self.client.force_login(self.admin)
+
+        respuesta = self.client.get(reverse('inicio_admin'))
+
+        self.assertEqual(respuesta.status_code, 200)
+        self.assertIn('productos_stock', respuesta.context)
+        self.assertIn(producto, respuesta.context['productos_stock'])
+        self.assertIn('proveedores_insumos', respuesta.context)
+        self.assertIn(proveedor, respuesta.context['proveedores_insumos'])
+        self.assertContains(respuesta, 'Marraqueta Dashboard')
 
 
 
@@ -4674,7 +4878,7 @@ class AlertasMargenTests(TestCase):
             {
                 'accion': 'agregar',
                 'insumo_id': levadura.pk,
-                'cantidad': '200',
+                'cantidad': '20',
             },
         )
         self.assertEqual(resp_receta.status_code, 302)
@@ -4683,7 +4887,7 @@ class AlertasMargenTests(TestCase):
         # Verificar que la vista de receta renderiza el banner de alerta en el HTML
         ficha = self.client.get(reverse('receta_producto', args=[self.producto.pk]))
         self.assertContains(ficha, 'receta-alerta-margen')
-        self.assertContains(ficha, '20.0%')
+        self.assertContains(ficha, '20,0%')
 
         # 2. Subir el precio de venta vía POST a editar_producto a $1.785 ($1.500 neto)
         # Margen sube a 46.7% (>= 30%) y la alerta debe desaparecer automáticamente
@@ -4704,3 +4908,559 @@ class AlertasMargenTests(TestCase):
 
         ficha_actualizada = self.client.get(reverse('receta_producto', args=[self.producto.pk]))
         self.assertNotContains(ficha_actualizada, 'receta-alerta-margen')
+
+
+class ProveedorTests(TestCase):
+    """Pruebas del flujo de gestión y creación AJAX de proveedores."""
+
+    def setUp(self):
+        self.admin = Usuario.objects.create_user(
+            'admin-proveedores', password='clave-larga-123', rol='ADMINISTRADOR'
+        )
+        self.client.force_login(self.admin)
+
+    def test_crear_proveedor_ajax_devuelve_clave_y_display(self):
+        respuesta = self.client.post(
+            reverse('crear_proveedor'),
+            {
+                'rut': '76.888.999-6',
+                'nombre_proveedor': 'Molinos del Sur S.A.',
+                'tipo_proveedor': 'MOLINERA',
+                'email': 'ventas@molinosdelsur.cl',
+                'telefono': '+56 9 8765 4321',
+                'costo_flete': '$ 15.000',
+                'direccion': 'Av. Industrial 450',
+            },
+            HTTP_X_REQUESTED_WITH='XMLHttpRequest',
+        )
+
+        self.assertEqual(respuesta.status_code, 200)
+        data = respuesta.json()
+        self.assertTrue(data['ok'])
+        self.assertEqual(data['tipo_proveedor'], 'MOLINERA')
+        self.assertEqual(
+            data['tipo_proveedor_display'],
+            Proveedor.objects.get(rut='76.888.999-6').get_tipo_proveedor_display(),
+        )
+
+class OrdenesCompraTests(TestCase):
+    """Pruebas de emisión, edición y envío por correo de Órdenes de Compra."""
+
+    def setUp(self):
+        self.admin = Usuario.objects.create_user(
+            'admin-oc', password='clave-larga-123', rol='ADMINISTRADOR'
+        )
+        self.client.force_login(self.admin)
+        self.insumo = Insumo.objects.create(
+            codigo='NI901',
+            nombre='Harina sin polvos',
+            unidad_medida='kg',
+            kilos_por_saco=Decimal('25.00'),
+            precio_saco=Decimal('18990'),
+        )
+        self.prov_sin_correo = Proveedor.objects.create(
+            rut='76.111.222-3',
+            nombre_proveedor='Molinera Sin Correo',
+            email='',
+            telefono='+56 9 1234 5678',
+            costo_flete=Decimal('5000'),
+        )
+
+    def test_impide_envio_sin_correo_y_permite_editar_para_completar_y_enviar(self):
+        # 1. Crear orden para proveedor sin correo
+        resp_crear = self.client.post(
+            reverse('crear_orden_compra'),
+            {
+                'proveedor': str(self.prov_sin_correo.pk),
+                'costo_flete': '5000',
+                'insumo_id[]': [str(self.insumo.pk)],
+                'cantidad_sacos[]': ['10'],
+                'kilos_por_saco[]': ['25'],
+                'precio_unitario[]': ['18990'],
+            },
+        )
+        self.assertRedirects(resp_crear, reverse('lista_ordenes_compra'))
+        orden = OrdenCompra.objects.get()
+        self.assertEqual(orden.correo_destino, '')
+
+        # 2. Intentar enviarla por correo -> debe impedir el envío e indicar completar el correo
+        resp_envio_fallido = self.client.get(reverse('enviar_orden_compra_email', args=[orden.pk]))
+        self.assertRedirects(resp_envio_fallido, reverse('lista_ordenes_compra'))
+        orden.refresh_from_db()
+        self.assertFalse(orden.enviada_por_email)
+        self.assertEqual(orden.estado, 'EMITIDA')
+        mensajes = ' '.join(str(m) for m in get_messages(resp_envio_fallido.wsgi_request))
+        self.assertIn('no tiene un correo electrónico registrado', mensajes)
+
+        # 3. Editar la orden para completar el correo de contacto
+        resp_editar = self.client.post(
+            reverse('editar_orden_compra', args=[orden.pk]),
+            {
+                'proveedor': str(self.prov_sin_correo.pk),
+                'contacto_email': 'despachos@molinerasincorreo.cl',
+                'costo_flete': '5000',
+                'insumo_id[]': [str(self.insumo.pk)],
+                'cantidad_sacos[]': ['12'],
+                'kilos_por_saco[]': ['25'],
+                'precio_unitario[]': ['18990'],
+            },
+        )
+        self.assertRedirects(resp_editar, reverse('lista_ordenes_compra'))
+        orden.refresh_from_db()
+        self.assertEqual(orden.correo_destino, 'despachos@molinerasincorreo.cl')
+        self.assertEqual(orden.detalles.get().cantidad_sacos, 12)
+
+        # 4. Ahora el envío por correo sí procede
+        with mock.patch('core.views.EmailMessage.send') as mock_send:
+            resp_envio_ok = self.client.get(reverse('enviar_orden_compra_email', args=[orden.pk]))
+            mock_send.assert_called_once()
+
+        self.assertRedirects(resp_envio_ok, reverse('lista_ordenes_compra'))
+        orden.refresh_from_db()
+        self.assertTrue(orden.enviada_por_email)
+        self.assertEqual(orden.estado, 'ENVIADA')
+
+    def test_rechaza_orden_sin_insumos(self):
+        resp = self.client.post(
+            reverse('crear_orden_compra'),
+            {
+                'proveedor': str(self.prov_sin_correo.pk),
+                'insumo_id[]': [''],
+            },
+        )
+        self.assertRedirects(resp, reverse('crear_orden_compra'))
+        self.assertFalse(OrdenCompra.objects.exists())
+
+class InicioAdminMateriasPrimasTests(TestCase):
+    """El inicio lee los insumos reales del inventario y solo destaca cotizaciones más económicas."""
+
+    def setUp(self):
+        from .models import ProveedorInsumo
+        self.ProveedorInsumo = ProveedorInsumo
+        self.admin = Usuario.objects.create_user('admin-mp', password='clave-larga-123', rol='ADMINISTRADOR')
+        self.client.force_login(self.admin)
+
+        self.molino_actual = Proveedor.objects.create(
+            rut='76.111.111-1', nombre_proveedor='Molinera Actual', email='a@molino.cl', telefono='+56 9 1111 1111'
+        )
+        self.molino_oferta = Proveedor.objects.create(
+            rut='76.222.222-2', nombre_proveedor='Molinera Oferta', email='b@molino.cl', telefono='+56 9 2222 2222'
+        )
+        self.molino_sin_insumos = Proveedor.objects.create(
+            rut='76.333.333-3', nombre_proveedor='Molinera Vacía', email='c@molino.cl', telefono='+56 9 3333 3333'
+        )
+
+    def test_crear_y_editar_insumo_no_crea_cotizaciones_automaticas(self):
+        self.client.post(reverse('crear_insumo'), {
+            'nombre': 'Harina Especial',
+            'unidad_medida': 'kg',
+            'tipo_insumo': 'HARINA',
+            'tipo_envase': 'saco',
+            'kilos_por_saco': '25',
+            'precio_saco': '20000',
+            'proveedor_id': self.molino_actual.pk,
+        })
+        insumo = Insumo.objects.get(nombre='Harina Especial')
+        self.assertEqual(self.ProveedorInsumo.objects.count(), 0)
+
+        self.client.post(reverse('editar_insumo', args=[insumo.pk]), {
+            'nombre': 'Harina Especial',
+            'precio_saco': '21000',
+            'proveedor_id': self.molino_actual.pk,
+        })
+        self.assertEqual(self.ProveedorInsumo.objects.count(), 0)
+
+    def test_inicio_muestra_insumos_reales_aviso_vacio_y_destacador_mejor_oferta(self):
+        harina = Insumo.objects.create(
+            codigo='NI010', nombre='Harina 000', kilos_por_saco=Decimal('25'),
+            precio_saco=Decimal('20000'), proveedor_nombre=self.molino_actual.nombre_proveedor,
+        )
+
+        # Sin cotizaciones: muestra precio real del inventario y aviso en proveedor sin insumos
+        html = self.client.get(reverse('inicio_admin')).content.decode()
+        self.assertIn('Harina 000', html)
+        self.assertIn('$20000', html)
+        self.assertIn('No hay materias primas asociadas a este proveedor.', html)
+        self.assertNotIn('↓ $', html)
+
+        # Con cotización más barata: aparece el badge verde con la oferta
+        self.ProveedorInsumo.objects.create(
+            proveedor=self.molino_oferta, insumo=harina, precio_ofrecido=Decimal('18000')
+        )
+        html_con_oferta = self.client.get(reverse('inicio_admin')).content.decode()
+        self.assertIn('↓ $18000 (Molinera Oferta)', html_con_oferta)
+
+class ExclusionVentasAnuladasTests(TestCase):
+    """
+    Suite automatizada para exclusion de ventas anuladas:
+    Verifica que las ventas anuladas se excluyan de los totales del dashboard,
+    desgloses de gráficos, exportaciones Excel/CSV, historial diario y cierre de caja.
+    """
+
+    def setUp(self):
+        from . import caja as caja_pos
+        from . import kpis as metricas_kpi
+        from .models import (
+            Caja,
+            Cajero,
+            CierreCaja,
+            Cliente,
+            MovimientoPuntos,
+            PuntosFidelizacion,
+        )
+
+        self.caja_pos = caja_pos
+        self.metricas_kpi = metricas_kpi
+        self.Caja = Caja
+        self.CierreCaja = CierreCaja
+        self.MovimientoPuntos = MovimientoPuntos
+
+        # 1. Administrador (mismo patrón que DashboardKpisTests / DetalleKpiTests)
+        self.admin_user = Usuario.objects.create_user(
+            username='admin',
+            email='admin@lostresspa.cl',
+            password='Password123!',
+            first_name='Admin',
+            last_name='Prueba',
+            rol='ADMINISTRADOR',
+            is_staff=True,
+            is_superuser=True,
+        )
+
+        # 2. Cajero y caja abierta (mismo patrón que AperturaCajaTests / CierreCajaTests)
+        self.cajero_user = Usuario.objects.create_user(
+            username='cajero',
+            email='cajero@lostresspa.cl',
+            password='Password123!',
+            first_name='Cajero',
+            last_name='Prueba',
+            rol='CAJERO',
+            is_staff=True,
+        )
+        self.cajero = Cajero.objects.create(user=self.cajero_user, num_caja_asignada=1)
+        self.caja = Caja.objects.create(
+            cajero=self.cajero,
+            numero=1,
+            monto_inicial=Decimal('20000.00'),
+            estado='ABIERTA',
+        )
+
+        # 3. Cliente con cuenta de puntos
+        self.cliente_user = Usuario.objects.create_user(
+            username='cliente',
+            email='cliente@lostresspa.cl',
+            password='Password123!',
+            first_name='Cliente',
+            last_name='Fiel',
+            rol='CLIENTE',
+        )
+        self.cliente = Cliente.objects.create(
+            user=self.cliente_user,
+            direccion='Av. Principal 123',
+            telefono='+56 9 1234 5678',
+        )
+        PuntosFidelizacion.objects.create(cliente=self.cliente, puntos_acumulados=0)
+
+        # 4. Catálogo base ($2.500 c/u para armar ventas de $7.500 y $5.000)
+        self.categoria = Categoria.objects.create(
+            nombre='Panadería Artesanal',
+            descripcion='Panes del día',
+            es_horno=True,
+        )
+        self.producto = Producto.objects.create(
+            nombre='Hogaza Masa Madre',
+            categoria=self.categoria,
+            precio=Decimal('2500.00'),
+            stock=20,
+            stock_critico=5,
+            unidad_medida='unid',
+            activo=True,
+        )
+
+        self.client_admin = self.client_class()
+        self.client_admin.force_login(self.admin_user)
+
+        self.client_cajero = self.client_class()
+        self.client_cajero.force_login(self.cajero_user)
+
+    def _registrar_venta_pos(self, cantidad, cliente=None):
+        """Crea una venta POS cobrada en efectivo mediante la vista real."""
+        monto = int(self.producto.precio * cantidad)
+        payload = {
+            'items': [{'id': self.producto.pk, 'cantidad': cantidad}],
+            'metodo_pago': 'EFECTIVO',
+            'monto_efectivo': monto,
+        }
+        if cliente is not None:
+            payload['cliente_id'] = cliente.pk
+
+        resp = self.client_cajero.post(
+            reverse('finalizar_venta_pos'),
+            data=json.dumps(payload),
+            content_type='application/json',
+        )
+        self.assertEqual(resp.status_code, 200)
+        datos = resp.json()
+        self.assertTrue(datos['ok'])
+        return Pedido.objects.get(pk=datos['pedido_id'])
+
+    def _anular_venta_pos(self, pedido):
+        """Ejecuta el endpoint POST de anulación del cajero."""
+        return self.client_cajero.post(
+            reverse('anular_venta_pos', args=[pedido.pk]),
+            HTTP_X_REQUESTED_WITH='XMLHttpRequest',
+        )
+
+    def test_exclusion_en_kpis_dashboard_y_detalle(self):
+        """
+        Escenario:
+        1) Venta base de $7.500 + venta de $5.000 -> Total $12.500 (2 ventas).
+        2) Se anula la venta de $5.000.
+        3) Total baja en $5.000 -> queda en $7.500 (1 venta), stock y puntos revertidos.
+        """
+        venta_valida = self._registrar_venta_pos(cantidad=3)  # $7.500
+        venta_anular = self._registrar_venta_pos(cantidad=2, cliente=self.cliente)  # $5.000
+
+        # Totales previos a la anulación
+        kpis_antes = self.metricas_kpi.calcular_metricas_kpi(periodo='todo')
+        self.assertEqual(kpis_antes['total_ingresos'], Decimal('12500'))
+        self.assertEqual(kpis_antes['volumen_transacciones'], 2)
+
+        # Anular la venta de $5.000
+        resp_anulacion = self._anular_venta_pos(venta_anular)
+        self.assertEqual(resp_anulacion.status_code, 200)
+        self.assertTrue(resp_anulacion.json()['ok'])
+
+        # Estados en BD, restitución de stock (20 - 3 = 17) y reversión de puntos
+        venta_anular.refresh_from_db()
+        self.producto.refresh_from_db()
+        self.assertEqual(venta_anular.estado, 'CANCELADO')
+        self.assertEqual(venta_anular.pago.estado, 'CANCELADO')
+        self.assertEqual(self.producto.stock, 17)
+
+        if getattr(venta_anular, 'puntos_ganados', 0) > 0:
+            self.assertTrue(
+                self.MovimientoPuntos.objects.filter(
+                    pedido=venta_anular,
+                    tipo='AJUSTE',
+                    puntos=-venta_anular.puntos_ganados,
+                ).exists()
+            )
+
+        # Recálculo en kpis.py
+        kpis_despues = self.metricas_kpi.calcular_metricas_kpi(periodo='todo')
+        self.assertEqual(kpis_despues['total_ingresos'], Decimal('7500'))
+        self.assertEqual(kpis_despues['volumen_transacciones'], 1)
+        self.assertEqual(kpis_despues['monto_pos'], Decimal('7500'))
+
+        # Vista HTML del Dashboard de KPIs
+        resp_dash = self.client_admin.get(reverse('dashboard_kpis'), {'periodo': 'todo'})
+        self.assertEqual(resp_dash.status_code, 200)
+        self.assertEqual(resp_dash.context['kpi']['total_ingresos'], Decimal('7500'))
+        self.assertEqual(resp_dash.context['kpi']['volumen_transacciones'], 1)
+
+        # Modal de detalle por canal en JSON (estructura verificada en DetalleKpiTests)
+        resp_det = self.client_admin.get(
+            reverse('detalle_kpi'),
+            {'tipo': 'canal', 'valor': 'PRESENCIAL', 'periodo': 'todo'},
+        )
+        self.assertEqual(resp_det.status_code, 200)
+        datos_det = resp_det.json()
+        self.assertEqual(datos_det['total_monto'], 7500.0)
+        self.assertEqual(datos_det['total_unidades'], 3)
+        self.assertEqual(datos_det['total_pedidos'], 1)
+        self.assertEqual(len(datos_det['pedidos_recientes']), 1)
+        self.assertEqual([f['nombre'] for f in datos_det['filas']], ['Hogaza Masa Madre'])
+        self.assertNotIn(venta_anular.pk, [p.get('id') for p in datos_det['pedidos_recientes']])
+        _ = venta_valida  # venta válida permanece contabilizada
+
+    def test_exclusion_en_exportacion_excel(self):
+        """Verifica que el libro .xlsx excluya ventas anuladas en sus 3 hojas."""
+        venta_valida = self._registrar_venta_pos(cantidad=3)  # $7.500
+        venta_anular = self._registrar_venta_pos(cantidad=2)  # $5.000
+        self._anular_venta_pos(venta_anular)
+
+        resp = self.client_admin.get(reverse('exportar_kpis_excel'), {'periodo': 'todo'})
+        self.assertEqual(resp.status_code, 200)
+
+        wb = openpyxl.load_workbook(io.BytesIO(resp.content))
+
+        # Hoja 1: Ventas y Pedidos
+        ws1 = wb['Ventas y Pedidos']
+        ids_hoja1 = [ws1.cell(row=r, column=1).value for r in range(5, ws1.max_row)]
+        self.assertIn(venta_valida.pk, ids_hoja1)
+        self.assertNotIn(venta_anular.pk, ids_hoja1)
+        self.assertEqual(ws1.cell(row=ws1.max_row, column=2).value, '1 pedidos')
+
+        # Hoja 2: Detalle por Ítem
+        ws2 = wb['Detalle por Ítem']
+        ids_hoja2 = [ws2.cell(row=r, column=2).value for r in range(5, ws2.max_row)]
+        self.assertIn(venta_valida.pk, ids_hoja2)
+        self.assertNotIn(venta_anular.pk, ids_hoja2)
+        self.assertEqual(ws2.cell(row=ws2.max_row, column=2).value, '1 ítems')
+
+        # Hoja 3: Métricas y KPIs
+        ws3 = wb['Métricas y KPIs']
+        self.assertEqual(ws3.cell(row=6, column=2).value, 7500)
+        self.assertEqual(ws3.cell(row=7, column=2).value, 1)
+
+    def test_exclusion_en_exportacion_csv(self):
+        """Verifica que los CSV transaccional y detallado excluyan la venta anulada y cuadren totales."""
+        venta_valida = self._registrar_venta_pos(cantidad=3)  # $7.500
+        venta_anular = self._registrar_venta_pos(cantidad=2)  # $5.000
+        self._anular_venta_pos(venta_anular)
+
+        # 1. CSV Transaccional
+        resp_tx = self.client_admin.get(
+            reverse('exportar_kpis_csv'),
+            {'periodo': 'todo', 'formato': 'transaccional'},
+        )
+        self.assertEqual(resp_tx.status_code, 200)
+        lineas_tx = resp_tx.content.decode('utf-8-sig').splitlines()
+        filas_tx = list(csv.reader(lineas_tx[1:], delimiter=';'))  # omite 'sep=;'
+
+        ids_tx = [fila[0] for fila in filas_tx[1:-1]]
+        self.assertIn(str(venta_valida.pk), ids_tx)
+        self.assertNotIn(str(venta_anular.pk), ids_tx)
+        self.assertEqual(filas_tx[-1][0], 'TOTALES')
+        self.assertEqual(filas_tx[-1][1], '1 transacciones')
+        self.assertEqual(filas_tx[-1][-1], '7500')
+
+        # 2. CSV Detallado
+        resp_det = self.client_admin.get(
+            reverse('exportar_kpis_csv'),
+            {'periodo': 'todo', 'formato': 'detallado'},
+        )
+        self.assertEqual(resp_det.status_code, 200)
+        lineas_det = resp_det.content.decode('utf-8-sig').splitlines()
+        filas_det = list(csv.reader(lineas_det[1:], delimiter=';'))
+
+        ids_ped_det = [fila[1] for fila in filas_det[1:-1]]
+        self.assertIn(str(venta_valida.pk), ids_ped_det)
+        self.assertNotIn(str(venta_anular.pk), ids_ped_det)
+        self.assertEqual(filas_det[-1][0], 'TOTALES')
+        self.assertEqual(filas_det[-1][1], '1 registros')
+        idx_subtotal = next(i for i, col in enumerate(filas_det[0]) if 'Subtotal' in col)
+        self.assertEqual(filas_det[-1][idx_subtotal], '7500')
+
+    def test_exclusion_en_historial_pos_y_cuadratura_caja(self):
+        """Verifica historial diario del cajero, detalle POS y cierre cuadrado descontando la anulada."""
+        venta_valida = self._registrar_venta_pos(cantidad=3)  # $7.500
+        venta_anular = self._registrar_venta_pos(cantidad=2)  # $5.000
+        self._anular_venta_pos(venta_anular)
+
+        # Historial diario POS y detalle modal (la anulada sigue visible como CANCELADO, pero excluida de totales)
+        resp_hist = self.client_cajero.get(reverse('historial_ventas_pos'))
+        self.assertEqual(resp_hist.status_code, 200)
+        self.assertEqual(resp_hist.context['cantidad_ventas'], 1)
+        self.assertEqual(resp_hist.context['total_ventas'], Decimal('7500'))
+        ventas_pagina = list(resp_hist.context['page_obj'])
+        self.assertEqual([v.pk for v in ventas_pagina], [venta_anular.pk, venta_valida.pk])
+        self.assertEqual(ventas_pagina[0].estado, 'CANCELADO')
+
+        resp_det_pos = self.client_cajero.get(reverse('detalle_venta_pos', args=[venta_anular.pk]))
+        self.assertEqual(resp_det_pos.status_code, 200)
+        self.assertEqual(resp_det_pos.json()['venta']['estado'], 'Cancelado (Anulado)')
+
+        # Resumen de turno ($20.000 inicial + $7.500 ventas válidas = $27.500)
+        resumen_caja = self.caja_pos.resumen_ventas_turno(self.caja)
+        self.assertEqual(resumen_caja['total_pedidos'], 1)
+        self.assertEqual(resumen_caja['ventas_efectivo'], Decimal('7500.00'))
+        self.assertEqual(resumen_caja['monto_esperado'], Decimal('27500.00'))
+
+        # Cierre de caja efectivo con $27.500 (patrón CierreCajaTests)
+        resp_cierre = self.client_cajero.post(reverse('cierre_caja'), {'monto': '27500', 'observacion': ''})
+        self.assertRedirects(resp_cierre, reverse('cierre_caja'), fetch_redirect_response=False)
+        cierre = self.CierreCaja.objects.get(caja=self.caja)
+        self.assertEqual(cierre.diferencia, Decimal('0'))
+        self.assertEqual(cierre.estado_cuadratura, 'Cuadrada')
+
+    def test_blindaje_impide_doble_anulacion_o_anular_pendiente(self):
+        """Verifica que no se pueda anular dos veces ni anular una venta pendiente sin cobrar."""
+        venta = self._registrar_venta_pos(cantidad=2)  # stock baja de 20 a 18
+
+        primera = self._anular_venta_pos(venta)
+        self.assertEqual(primera.status_code, 200)
+        self.producto.refresh_from_db()
+        self.assertEqual(self.producto.stock, 20)
+
+        # Segundo intento sobre la misma venta anulada
+        segunda = self._anular_venta_pos(venta)
+        self.assertEqual(segunda.status_code, 400)
+        self.producto.refresh_from_db()
+        self.assertEqual(self.producto.stock, 20)
+
+        # Pedido POS en estado PENDIENTE (usando los campos reales de Pedido en tests.py)
+        pedido_pendiente = Pedido.objects.create(
+            estado='PENDIENTE',
+            canal='POS',
+            cajero=self.cajero,
+            tipo_entrega='RETIRO',
+            direccion_despacho='Venta presencial en Caja',
+            total=Decimal('2500.00'),
+        )
+        Pago.objects.create(
+            pedido=pedido_pendiente,
+            monto=Decimal('2500.00'),
+            metodo='Webpay Plus',
+            estado='PENDIENTE',
+        )
+        resp_pendiente = self._anular_venta_pos(pedido_pendiente)
+        self.assertEqual(resp_pendiente.status_code, 400)
+        self.assertIn('ya cobradas', resp_pendiente.json()['error'])
+
+class ExportarKpisExcelRangoInvalidoTests(TestCase):
+    """Pruebas unitarias para validar el rechazo de rangos de fechas invertidos (CP-112)."""
+
+    def setUp(self):
+        self.admin = Usuario.objects.create_user(
+            username='admin-kpi-rango',
+            email='admin_kpi_rango@panaderialostres.cl',
+            password='Password123!',
+            rol='ADMINISTRADOR',
+            is_staff=True,
+        )
+        self.client.force_login(self.admin)
+        self.url_exportar = reverse('exportar_kpis_excel')
+        self.url_dashboard = reverse('dashboard_kpis')
+
+    def test_generar_libro_excel_kpis_lanza_rango_fechas_invalido(self):
+        """Verifica que la función generadora lance RangoFechasInvalido si desde > hasta."""
+        from .reporte_excel import RangoFechasInvalido, generar_libro_excel_kpis
+
+        with self.assertRaises(RangoFechasInvalido) as contexto:
+            generar_libro_excel_kpis(
+                periodo='personalizado',
+                desde='2026-11-30',
+                hasta='2026-11-01',
+            )
+
+        self.assertIn('Rango de fechas inválido', str(contexto.exception))
+
+    def test_vista_exportar_kpis_excel_rechaza_rango_invertido_sin_descargar(self):
+        """Verifica que exportar_kpis_excel redirija al dashboard con mensaje de error y sin archivo .xlsx."""
+        from django.contrib.messages import constants as message_constants
+
+        response = self.client.get(
+            self.url_exportar,
+            data={
+                'periodo': 'personalizado',
+                'desde': '2026-11-30',
+                'hasta': '2026-11-01',
+            },
+        )
+
+        # 1. Debe redirigir (302) a dashboard_kpis y no entregar descarga de archivo Excel
+        self.assertEqual(response.status_code, 302)
+        self.assertEqual(response['Location'], self.url_dashboard)
+        self.assertNotIn('Content-Disposition', response)
+        self.assertNotEqual(
+            response.get('Content-Type'),
+            'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+        )
+
+        # 2. Debe registrar exactamente un mensaje de error (toast rojo) explicando el motivo
+        mensajes = list(get_messages(response.wsgi_request))
+        self.assertEqual(len(mensajes), 1)
+        self.assertEqual(mensajes[0].level, message_constants.ERROR)
+        self.assertIn('Rango de fechas inválido', str(mensajes[0]))

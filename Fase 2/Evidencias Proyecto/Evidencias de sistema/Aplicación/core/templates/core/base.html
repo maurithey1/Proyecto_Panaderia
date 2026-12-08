@@ -33,13 +33,15 @@
                 ✓
               {% elif message.tags == 'error' %}
                 ✕
+              {% elif message.tags == 'warning' %}
+                ⚠
               {% else %}
                 ℹ
               {% endif %}
             </span>
             <span class="notificacion-toast__texto">{{ message }}</span>
           </div>
-          <button type="button" class="notificacion-toast__cerrar" onclick="this.parentElement.remove()" aria-label="Cerrar notificación">&times;</button>
+          <button type="button" class="notificacion-toast__cerrar" onclick="cerrarToast(this.parentElement)" aria-label="Cerrar notificación">&times;</button>
         </div>
       {% endfor %}
     </div>
@@ -85,9 +87,18 @@
             <div class="usuario-dropdown__menu" id="usuarioMenu">
               <div class="usuario-dropdown__header">
                 <strong>{{ user.get_full_name|default:user.username }}</strong>
-                <small>{{ user.email|default:"Cliente registrado" }}</small>
+                <small>
+                  {% if user.es_administrador %}
+                    Administrador
+                  {% elif user.es_cajero %}
+                    Cajero
+                  {% else %}
+                    {{ user.email|default:"Cliente registrado" }}
+                  {% endif %}
+                </small>
               </div>
               <hr class="usuario-dropdown__divider">
+
               {% if user.es_administrador %}
                 <a href="{% url 'inicio_admin' %}" class="usuario-dropdown__item">
                   <svg class="icono" aria-hidden="true"><use href="#i-pan"/></svg>
@@ -97,16 +108,23 @@
                   <svg class="icono" aria-hidden="true"><use href="#i-espiga"/></svg>
                   <span>Métricas y KPIs</span>
                 </a>
-                <hr class="usuario-dropdown__divider">
+              {% elif user.es_cajero %}
+                <a href="{% url 'inicio_cajero' %}" class="usuario-dropdown__item">
+                  <svg class="icono" aria-hidden="true"><use href="#i-pan"/></svg>
+                  <span>Terminal POS</span>
+                </a>
+              {% else %}
+                <a href="{% url 'mis_pedidos' %}" class="usuario-dropdown__item">
+                  <svg class="icono" aria-hidden="true"><use href="#i-pan"/></svg>
+                  <span>Mis Pedidos</span>
+                </a>
+                <a href="{% url 'configuracion_cuenta' %}" class="usuario-dropdown__item">
+                  <svg class="icono" aria-hidden="true"><use href="#i-ajustes"/></svg>
+                  <span>Configuración de cuenta</span>
+                </a>
               {% endif %}
-              <a href="{% url 'mis_pedidos' %}" class="usuario-dropdown__item">
-                <svg class="icono" aria-hidden="true"><use href="#i-pan"/></svg>
-                <span>Mis Pedidos</span>
-              </a>
-              <a href="{% url 'configuracion_cuenta' %}" class="usuario-dropdown__item">
-                <svg class="icono" aria-hidden="true"><use href="#i-ajustes"/></svg>
-                <span>Configuración de cuenta</span>
-              </a>
+
+              <hr class="usuario-dropdown__divider">
               <form method="post" action="{% url 'logout' %}" style="margin: 0;">
                 {% csrf_token %}
                 <button type="submit" class="usuario-dropdown__item usuario-dropdown__item--danger" style="width: 100%; border: 0; background: transparent; text-align: left; font: inherit; cursor: pointer;">

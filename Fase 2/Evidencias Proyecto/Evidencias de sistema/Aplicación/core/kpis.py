@@ -6,7 +6,7 @@ from decimal import Decimal
 from django.db.models import Sum, Count, Avg, F, Q
 from django.utils import timezone
 from django.db.models.functions import TruncDate
-
+from . import recetas as recetas_productos
 from .models import (
     Pedido, DetallePedido, Producto, Categoria, Insumo,
     CierreCaja, PuntosFidelizacion, Receta, IngredienteReceta,
@@ -94,6 +94,14 @@ def _obtener_rango_fechas(periodo='mes', desde_str=None, hasta_str=None):
         'clave_periodo': periodo,
     }
 
+def _numero_cantidad(valor):
+    """Devuelve int si la cantidad es entera (5.000 -> 5) o float limpio si tiene decimales (0.750 -> 0.75)."""
+    if valor is None:
+        return 0
+    dec = Decimal(str(valor)).normalize()
+    if dec == dec.to_integral_value():
+        return int(dec)
+    return float(dec)
 
 def calcular_metricas_kpi(periodo='mes', desde=None, hasta=None):
     """
@@ -212,7 +220,7 @@ def calcular_metricas_kpi(periodo='mes', desde=None, hasta=None):
     for item in top_productos_query:
         nombre = item['producto__nombre']
         monto = float(item['recaudacion'] or 0)
-        unidades = int(item['unidades'] or 0)
+        unidades = _numero_cantidad(item['unidades'])
         top_5_nombres.append(nombre)
         top_5_montos.append(monto)
         top_5_unidades.append(unidades)
@@ -347,20 +355,17 @@ def calcular_metricas_kpi(periodo='mes', desde=None, hasta=None):
         if not prod.activo or prod.precio <= 0:
             continue
 
-        costo_receta = Decimal('0')
-        for ing in rec.ingredientes.all():
-            costo_ingrediente = ing.cantidad * (ing.insumo.precio_unitario or Decimal('0'))
-            costo_receta += costo_ingrediente
-
-        ganancia_bruta = prod.precio - costo_receta
-        margen_pct = round(((ganancia_bruta / prod.precio) * 100), 1) if prod.precio > 0 else Decimal('0')
+        info_costo = recetas_productos.detalle_costo(prod)
+        if info_costo['margen'] is None:
+            continue
 
         item_margen = {
             'producto': prod.nombre,
-            'precio_venta': float(prod.precio),
-            'costo_elaboracion': float(costo_receta),
-            'ganancia_bruta': float(ganancia_bruta),
-            'margen_porcentaje': float(margen_pct),
+            'precio_venta': float(info_costo['precio']),
+            'precio_neto': round(float(info_costo['precio_neto']), 0),
+            'costo_elaboracion': round(float(info_costo['costo']), 2),
+            'ganancia_bruta': round(float(info_costo['ganancia']), 0),
+            'margen_porcentaje': round(float(info_costo['margen']), 1),
         }
         lista_margenes.append(item_margen)
 
@@ -664,7 +669,11 @@ def detalle_kpi(tipo, valor, periodo='mes', desde=None, hasta=None):
         return None
 
     total = detalles.aggregate(monto=Sum('subtotal'), unidades=Sum('cantidad'))
-    nombres_canal = {'PRESENCIAL': 'POS (Presencial)', 'WEB': 'E-commerce (Webpay)'}
+    nombres_canal = {
+        'PRESENCIAL': 'POS (Presencial)',
+        'POS': 'POS (Presencial)',
+        'WEB': 'E-commerce (Webpay)',
+    }
     filas = []
     for fila in detalles.values(agrupar).annotate(
         monto=Sum('subtotal'), unidades=Sum('cantidad')
@@ -672,7 +681,7 @@ def detalle_kpi(tipo, valor, periodo='mes', desde=None, hasta=None):
         nombre = fila[agrupar] or 'Sin nombre'
         filas.append({
             'nombre': nombres_canal.get(nombre, nombre),
-            'unidades': int(fila['unidades'] or 0),
+            'unidades': _numero_cantidad(fila['unidades']),
             'monto': float(fila['monto'] or 0),
         })
 
@@ -692,7 +701,7 @@ def detalle_kpi(tipo, valor, periodo='mes', desde=None, hasta=None):
         'etiqueta_filas': etiqueta,
         'periodo': rango['nombre_periodo'],
         'total_monto': float(total['monto'] or 0),
-        'total_unidades': int(total['unidades'] or 0),
+        'total_unidades': _numero_cantidad(total['unidades']),
         'total_pedidos': len(ids_pedidos),
         'filas': filas,
         'pedidos_recientes': recientes,

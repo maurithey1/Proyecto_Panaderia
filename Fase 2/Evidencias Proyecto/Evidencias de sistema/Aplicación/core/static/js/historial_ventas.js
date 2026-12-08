@@ -8,6 +8,9 @@
   var modal = document.getElementById('historial-modal');
   var titulo = document.getElementById('historial-modal-titulo');
   var cuerpo = document.getElementById('historial-modal-cuerpo');
+  var accionesPdf = document.getElementById('historial-modal-acciones-pdf');
+  var btnVerPdf = document.getElementById('historial-btn-ver-pdf');
+  var btnDescargarPdf = document.getElementById('historial-btn-descargar-pdf');
   if (!modal || !titulo || !cuerpo || typeof modal.showModal !== 'function' || !window.fetch) { return; }
 
   var TITULO_INICIAL = 'Detalle de la venta';
@@ -39,6 +42,155 @@
       p.appendChild(enlace);
     }
     cuerpo.replaceChildren(p);
+  }
+
+  var btnAnular = document.getElementById('historial-btn-anular');
+  var ventaActual = null;
+
+  var modalConfirmar = document.getElementById('historial-modal-confirmar');
+  var confirmarTitulo = document.getElementById('historial-confirmar-titulo');
+  var confirmarNumero = document.getElementById('historial-confirmar-numero');
+  var confirmarMonto = document.getElementById('historial-confirmar-monto');
+  var confirmarError = document.getElementById('historial-confirmar-error');
+  var btnConfirmarCancelar = document.getElementById('historial-confirmar-cancelar');
+  var btnConfirmarAceptar = document.getElementById('historial-confirmar-aceptar');
+  var anulandoEnCurso = false;
+  var pulsoEnFondoConfirmar = false;
+
+  function getCsrfTokenHistorial() {
+    var input = document.querySelector('[name=csrfmiddlewaretoken]');
+    return input ? input.value : '';
+  }
+
+  function mostrarErrorConfirmar(mensaje) {
+    if (!confirmarError) { return; }
+    confirmarError.textContent = mensaje;
+    confirmarError.hidden = false;
+  }
+
+  function limpiarErrorConfirmar() {
+    if (!confirmarError) { return; }
+    confirmarError.textContent = '';
+    confirmarError.hidden = true;
+  }
+
+  function setEstadoAnulando(cargando) {
+    anulandoEnCurso = cargando;
+    if (btnAnular) { btnAnular.disabled = cargando; }
+    if (btnConfirmarCancelar) { btnConfirmarCancelar.disabled = cargando; }
+    if (btnConfirmarAceptar) {
+      btnConfirmarAceptar.disabled = cargando;
+      btnConfirmarAceptar.textContent = cargando ? 'Anulando…' : 'Sí, anular venta';
+    }
+  }
+
+  function ocultarAccionesPdf() {
+    ventaActual = null;
+    anulandoEnCurso = false;
+    if (modalConfirmar && modalConfirmar.open) { modalConfirmar.close(); }
+    if (accionesPdf) { accionesPdf.style.display = 'none'; }
+    if (btnVerPdf) { btnVerPdf.href = '#'; }
+    if (btnDescargarPdf) { btnDescargarPdf.href = '#'; }
+    if (btnAnular) {
+      btnAnular.style.display = 'none';
+      btnAnular.disabled = false;
+    }
+  }
+
+  function mostrarAccionesPdf(venta) {
+    if (!accionesPdf || !btnVerPdf || !btnDescargarPdf || !venta || !venta.id) { return; }
+    ventaActual = venta;
+    var urlPdf = venta.url_pdf || ('/comprobante/' + encodeURIComponent(venta.id) + '/pdf/');
+    btnVerPdf.href = urlPdf;
+    btnDescargarPdf.href = urlPdf + '?descargar=1';
+    btnDescargarPdf.setAttribute('download', 'comprobante_pedido_' + venta.id + '.pdf');
+
+    if (btnAnular) {
+      if (!venta.es_anulada && venta.url_anular) {
+        btnAnular.style.display = 'inline-flex';
+      } else {
+        btnAnular.style.display = 'none';
+      }
+    }
+    accionesPdf.style.display = 'flex';
+  }
+
+  function abrirModalConfirmarAnulacion() {
+    if (!ventaActual || !ventaActual.url_anular || !modalConfirmar || typeof modalConfirmar.showModal !== 'function') {
+      return;
+    }
+    limpiarErrorConfirmar();
+    setEstadoAnulando(false);
+    if (confirmarNumero) { confirmarNumero.textContent = ventaActual.numero || ''; }
+    if (confirmarMonto) { confirmarMonto.textContent = textoTotal(ventaActual); }
+    if (!modalConfirmar.open) { modalConfirmar.showModal(); }
+    if (confirmarTitulo) { confirmarTitulo.focus(); }
+  }
+
+  function cerrarModalConfirmarAnulacion() {
+    if (anulandoEnCurso || !modalConfirmar || !modalConfirmar.open) { return; }
+    modalConfirmar.close();
+  }
+
+  if (btnAnular) {
+    btnAnular.addEventListener('click', abrirModalConfirmarAnulacion);
+  }
+
+  if (btnConfirmarCancelar) {
+    btnConfirmarCancelar.addEventListener('click', cerrarModalConfirmarAnulacion);
+  }
+
+  if (modalConfirmar) {
+    modalConfirmar.addEventListener('cancel', function (evento) {
+      if (anulandoEnCurso) { evento.preventDefault(); }
+    });
+    modalConfirmar.addEventListener('pointerdown', function (evento) {
+      pulsoEnFondoConfirmar = evento.target === modalConfirmar;
+    });
+    modalConfirmar.addEventListener('click', function (evento) {
+      var enFondo = evento.target === modalConfirmar && pulsoEnFondoConfirmar;
+      pulsoEnFondoConfirmar = false;
+      if (enFondo) { cerrarModalConfirmarAnulacion(); }
+    });
+    modalConfirmar.addEventListener('close', function () {
+      if (btnAnular && modal.open && !btnAnular.disabled) {
+        btnAnular.focus();
+      }
+    });
+  }
+
+  if (btnConfirmarAceptar) {
+    btnConfirmarAceptar.addEventListener('click', function () {
+      if (anulandoEnCurso || !ventaActual || !ventaActual.url_anular) { return; }
+      limpiarErrorConfirmar();
+      setEstadoAnulando(true);
+
+      fetch(ventaActual.url_anular, {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: {
+          'X-CSRFToken': getCsrfTokenHistorial(),
+          'X-Requested-With': 'XMLHttpRequest',
+          'Accept': 'application/json'
+        }
+      })
+        .then(function (r) { return r.json(); })
+        .then(function (datos) {
+          if (!datos || !datos.ok) {
+            setEstadoAnulando(false);
+            mostrarErrorConfirmar((datos && datos.error) || 'No se pudo anular la venta.');
+            return;
+          }
+          anulandoEnCurso = false;
+          if (modalConfirmar && modalConfirmar.open) { modalConfirmar.close(); }
+          modal.close();
+          window.location.reload();
+        })
+        .catch(function () {
+          setEstadoAnulando(false);
+          mostrarErrorConfirmar('Error de conexión al intentar anular la venta.');
+        });
+    });
   }
 
   function esLogin(url) {
@@ -142,6 +294,7 @@
     total.appendChild(crear('strong', null, textoTotal(venta)));
 
     cuerpo.replaceChildren(crearDatos(venta), crearTablaItems(venta), total);
+    mostrarAccionesPdf(venta);
   }
 
   // Pide el detalle y distingue sesión vencida, venta inexistente y fallas de red
@@ -200,6 +353,7 @@
 
   function abrir(boton) {
     disparador = boton;
+    ocultarAccionesPdf();
     ponerTitulo(boton.getAttribute('data-numero'));
     mostrarMensaje('Cargando…');
     if (!modal.open) { modal.showModal(); }
@@ -229,6 +383,7 @@
   modal.addEventListener('close', function () {
     if (peticion) { peticion.abort(); peticion = null; }
     cuerpo.removeAttribute('aria-busy');
+    ocultarAccionesPdf();
     if (disparador && document.body.contains(disparador)) { disparador.focus(); }
     disparador = null;
   });

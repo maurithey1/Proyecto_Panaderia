@@ -90,10 +90,10 @@ def opciones_items():
             'valor': f'producto-{p.pk}',
             'nombre': p.nombre,
             'etiqueta': f'{p.nombre}: {con_unidad(p.stock, unidad(p))}' if p.stock > 0 else f'{p.nombre}: sin stock',
-            'stock': p.stock,
+            'stock': _numero(p.stock),
             'unidad': unidad(p),
             'precio': _numero(p.precio),
-            'decimales': '',
+            'decimales': '1' if p.unidad_medida == 'kg' else '',
             'sin_stock': p.stock <= 0,
         }
         for p in Producto.objects.order_by('nombre')
@@ -185,8 +185,17 @@ def _envase_elegido(tipo, pk):
 def registrar_merma(responsable, item, cantidad, motivo, detalle=''):
     """Descuenta el stock y guarda la merma. Devuelve la Merma o lanza MermaInvalida."""
     tipo, pk = _leer_item(item)
-    envase = None if tipo == 'producto' else _envase_elegido(tipo, pk)
-    cantidad = _leer_cantidad(cantidad, decimales=envase is not None and envase.insumo.unidad != 'un.')
+    if tipo == 'producto':
+        producto = Producto.objects.filter(pk=pk).first()
+        if producto is None:
+            raise MermaInvalida('El producto o insumo seleccionado ya no existe.')
+        envase = None
+        permite_decimales = (producto.unidad_medida == 'kg')
+    else:
+        envase = _envase_elegido(tipo, pk)
+        permite_decimales = (envase.insumo.unidad != 'un.')
+
+    cantidad = _leer_cantidad(cantidad, decimales=permite_decimales)
 
     motivo = (motivo or '').strip()
     detalle = (detalle or '').strip()
@@ -211,18 +220,19 @@ def _merma_de_producto(responsable, pk, cantidad, motivo, detalle):
     if producto is None:
         raise MermaInvalida('El producto o insumo seleccionado ya no existe.')
     u = unidad(producto)
-    disponible = producto.stock
+    disponible = Decimal(str(producto.stock))
     if cantidad > disponible:
         raise MermaInvalida(
             f'Solo hay {con_unidad(disponible, u)} de {producto.nombre}: '
             f'la cantidad ({con_unidad(cantidad, u)}) excede el stock disponible.'
         )
-    producto.stock = disponible - int(cantidad)
+    producto.stock = disponible - cantidad
     producto.save(update_fields=['stock'])
     return Merma.objects.create(
         tipo=PRODUCTO, producto=producto, nombre_item=producto.nombre, unidad=u, cantidad=cantidad,
         motivo=motivo, detalle=detalle, stock_anterior=disponible, stock_resultante=producto.stock,
-        valor_estimado=(producto.precio or 0) * cantidad, responsable=responsable,
+        valor_estimado=((producto.precio or 0) * cantidad).quantize(Decimal('0.01')),
+        responsable=responsable,
     )
 
 
